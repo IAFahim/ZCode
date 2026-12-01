@@ -2218,8 +2218,11 @@ export const zcodeSessionRuntimePreferencesResultSchema = z
     memoryEnabled: z.boolean().default(false),
     // 自动压缩：旧 Host 缺席即开启 + 统一算法（尽量晚）。CLI 在创建或冷恢复 runtime 时读取；
     // 运行中的会话由 Host 经 v4 setAutoCompactPolicy 即时下发（非 CAS，每个模型步重新读取）。
+    // 下限 5 与 AppSettings 的 autoCompactThresholdPercent 保持一致；否则 5–9 的设置在 CLI 解析边界被拒。
     autoCompactEnabled: z.boolean().default(true),
-    autoCompactThresholdPercent: z.number().int().min(10).max(100).default(100),
+    autoCompactThresholdPercent: z.number().int().min(5).max(100).default(100),
+    // 命令心跳：模型等待运行中命令时的单次等待时长（毫秒）。旧 Host 缺席 → CLI 用缺省 15 分钟。
+    commandHeartbeatMs: z.number().int().min(60_000).max(7_200_000).optional(),
     askUserQuestionAutoResolutionEnabled: z.boolean().default(true),
     integratedTerminalShell: integratedTerminalShellSelectionSchema.optional(),
     // 兼容旧 Host：缺少字段时在协议解析边界使用当前默认策略。

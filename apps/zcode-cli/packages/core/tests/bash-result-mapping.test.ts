@@ -22,6 +22,13 @@ const GH_RATE_LIMIT_HINT =
   "<system-reminder>GitHub API rate limit exceeded (5,000/hr shared across all tools and agents). Run `gh api rate_limit --jq .resources` and sleep until reset before further gh calls. If polling in a loop, use ScheduleWakeup instead of retrying.</system-reminder>";
 const PNG_1X1_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+// 超时转后台时追加在原有句子之后（bash-model-content.ts）：命令没被杀、结束本轮也会被通知、等它用 TaskOutput。
+const TIMED_OUT_BACKGROUND_PREFIX =
+  "Command did not complete within its 120s timeout and was moved to the background (ID: exec_bg). Output is being written to: /tmp/exec_bg.output. ";
+const STILL_RUNNING =
+  "It is still running in the background; you will be notified when it exits even if you end your turn. To wait for it, use TaskOutput with block=true and no short timeout (do not poll).";
+const SYNC_STILL_RUNNING =
+  "It is still running in the background. To wait for it, use TaskOutput with block=true and no short timeout (do not poll).";
 
 describe("Bash result mapping", () => {
   it("parses image data URIs through the shared media helper", () => {
@@ -415,8 +422,34 @@ describe("Bash result mapping", () => {
         }),
       ),
     ).toBe(
-      "Command did not complete within its 120s timeout and was moved to the background (ID: exec_bg). Output is being written to: /tmp/exec_bg.output. You will be notified when it completes. To check interim output, use Read on that file path.",
+      `${TIMED_OUT_BACKGROUND_PREFIX}You will be notified when it completes. To check interim output, use Read on that file path. ${STILL_RUNNING}`,
     );
+  });
+
+  it("adds the keep-running guidance only when a foreground command times out", () => {
+    // 显式后台（run_in_background）的文案不变：那条路径本来就在说「在后台运行」。
+    const explicit = formatText(
+      bashOutput({
+        status: "backgrounded",
+        backgroundTaskId: "exec_bg",
+        persistedOutputPath: "/tmp/exec_bg.output",
+      }),
+    );
+    expect(explicit).not.toContain("no short timeout");
+
+    // 同步子代理结束时会封存通知：不能对它说「结束本轮也会被通知」，其余两句照给。
+    const sync = formatText(
+      bashOutput({
+        status: "backgrounded",
+        backgroundTaskId: "exec_bg",
+        persistedOutputPath: "/tmp/exec_bg.output",
+        timedOutAfterMs: 120_000,
+        backgroundInSyncSubagent: true,
+      }),
+    );
+    expect(sync).toContain(" To check interim output, use Read on that file path. ");
+    expect(sync.endsWith(SYNC_STILL_RUNNING)).toBe(true);
+    expect(sync).not.toContain("even if you end your turn");
   });
 
   it("appends the session cwd note after the background text", () => {
@@ -445,7 +478,7 @@ describe("Bash result mapping", () => {
         }),
       ),
     ).toBe(
-      `Command did not complete within its 120s timeout and was moved to the background (ID: exec_bg). Output is being written to: /tmp/exec_bg.output. You will be notified when it completes. To check interim output, use Read on that file path.\n${note}`,
+      `${TIMED_OUT_BACKGROUND_PREFIX}You will be notified when it completes. To check interim output, use Read on that file path. ${STILL_RUNNING}\n${note}`,
     );
   });
 
@@ -476,7 +509,7 @@ describe("Bash result mapping", () => {
         }),
       ),
     ).toBe(
-      `Command did not complete within its 120s timeout and was moved to the background (ID: exec_bg). Output is being written to: /tmp/exec_bg.output. ${sync} To check interim output, use Read on that file path.\nSession cwd remains /work/repo; directory changes made by the backgrounded command do not apply to subsequent commands.`,
+      `${TIMED_OUT_BACKGROUND_PREFIX}${sync} To check interim output, use Read on that file path. ${SYNC_STILL_RUNNING}\nSession cwd remains /work/repo; directory changes made by the backgrounded command do not apply to subsequent commands.`,
     );
   });
 

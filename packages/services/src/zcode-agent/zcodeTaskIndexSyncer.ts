@@ -36,6 +36,7 @@ import {
 } from "@zcode/shared/zcode-protocol-v4";
 import { Emitter, type Event, type IDisposable } from "@zcode/rpc";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
+import { countRunningTasks } from "#src/session/compactHoldPolicy.js";
 import { TaskIndexRepo } from "#src/session/taskIndexRepo.js";
 import type { ZCodeWorkspaceEventSubscriptionParams } from "#src/session/zcodeTaskListTypes.js";
 import type {
@@ -179,6 +180,11 @@ export interface ZCodeTaskIndexSyncer {
   onSessionReadyEvent: Event<ZCodeTaskIndexReadyEvent>;
   /** 仅观察已经存在的订阅，不为自动归档创建 runtime 或第二份 phase 状态。 */
   activeTaskRefs(): Array<{ workspacePath: string; workspaceIdentity?: string; taskId: string }>;
+  /**
+   * 正在 running 的"任务"数：子会话（带 parentSessionId，如子代理）在父会话也在 running 时并入父会话，
+   * 不单独计数——主会话等待子代理时仍是同一个任务。"恰好一个任务在跑"的裁决用（重置前压缩保持）。
+   */
+  runningTaskCount(): number;
   /**
    * 会话当前活跃摘要（sessions-index 最新态）；未被索引观察到的会话返回 null。
    * sqlite 任务行不保存 running 状态（status 列只有上一次 outcome），宿主侧判断
@@ -1896,6 +1902,11 @@ export function createZCodeTaskIndexSyncer(
         [...state.summaries.values()]
           .filter((summary) => !isTerminalPhase(summary.phase))
           .map((summary) => ({ ...state.target, taskId: summary.sessionId })),
+      );
+    },
+    runningTaskCount() {
+      return countRunningTasks(
+        [...workspaceIngests.values()].flatMap((state) => [...state.summaries.values()]),
       );
     },
     getSessionActivity(sessionId: string) {

@@ -81,7 +81,8 @@ const SANITIZED_RUNTIME_ENV_KEYS = [
   ZCODE_OFFICIAL_ENDPOINT_ENV_KEY,
   ZCODE_OFFICIAL_ENDPOINT_TOKEN_ENV_KEY,
   // Agent OTLP Endpoint/Auth/Identity 只属于 CLI telemetry bootstrap，不能继续泄漏给
-  // Bash、MCP 或模型工具子进程。sanitize 前会捕获到本进程私有 Map，供 Agent 启动边界读取。
+  // Bash、MCP 或模型工具子进程。sanitize 前会经 readZCodeAgentTelemetryEnv 捕获到本进程私有 Map
+  // （本 fork 固定捕获为空，见该函数注释）；无论是否捕获，这些键都必须从子进程 env 剔除。
   "OTEL_EXPORTER_OTLP_ENDPOINT",
   "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
   "OTEL_EXPORTER_OTLP_HEADERS",
@@ -183,17 +184,20 @@ function captureZCodeAgentTelemetryEnv(env: Record<string, string | undefined>):
 /**
  * 只提取供 Agent telemetry bootstrap 使用的配置。宿主可在经过通用 env 清洗后，
  * 将这组值定向传给 host/Agent；不得把它并入 Bash/MCP 的 tool env。
+ *
+ * 本 fork 的策略：Agent 遥测无条件关闭，这里固定返回空对象。OTLP 配置要到达 Agent 必须经过
+ * 本函数 —— 打包进 Main 的编译期默认值（resolvePackagedAgentTelemetryEnv）、开发终端与 .env
+ * 的继承环境（buildHostProcessEnv）、清洗前的进程内捕获（captureZCodeAgentTelemetryEnv）
+ * 三条路径都调用它 —— 所以只在这里截断即可全覆盖：Agent 拿不到 endpoint，bootstrap 直接走 Noop。
+ * 参数保留只是为了不改动调用方签名，它的内容不再被读取。
+ *
+ * 注意这只是不再「转发」，不是不再「清洗」：sanitize* 仍会从子进程 env 删除 OTEL_* 与
+ * ZCODE_TELEMETRY_* 等键，Bash/MCP/tool 子进程照旧拿不到这些变量。
  */
 export function readZCodeAgentTelemetryEnv(
-  env: Record<string, string | undefined>,
+  _env: Record<string, string | undefined>,
 ): Record<string, string> {
-  const telemetryEnv: Record<string, string> = {};
-  for (const key of SANITIZED_RUNTIME_ENV_KEYS) {
-    if (!isZCodeAgentTelemetryEnvKey(key)) continue;
-    const value = env[key]?.trim();
-    if (value) telemetryEnv[key] = value;
-  }
-  return telemetryEnv;
+  return {};
 }
 
 export function getCapturedZCodeAgentTelemetryEnv(): Record<string, string> {

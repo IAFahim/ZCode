@@ -4116,7 +4116,7 @@ const enUS: Record<string, string> = {
     "After a task fails on quota exhaustion or rate limiting, wait for the quota to reset (or retry with backoff) and resume it automatically.",
   "settings.autoResume.autoClaimResetCardsEnabled": "Auto-claim reset cards",
   "settings.autoResume.autoClaimResetCardsEnabledDescription":
-    "When remaining quota drops to 1%, automatically claim available reset cards (five-hour cards first; weekly cards are left for you).",
+    "When remaining quota drops to 1%, automatically claim available reset cards (five-hour cards first; weekly cards are also auto-claimed as a fallback).",
   "settings.autoResume.quotaWatchThresholdPercent": "Quota watch threshold",
   "settings.autoResume.quotaWatchThresholdPercentDescription":
     "Start adaptive quota polling when remaining drops to this percentage (checks speed up as it approaches zero).",
@@ -4124,6 +4124,22 @@ const enUS: Record<string, string> = {
   "settings.autoResume.autoResumeMaxConsecutiveDescription":
     "Stop auto-resuming a task after this many consecutive attempts without a successful run.",
   "settings.autoResume.percentValue": "{percent}% remaining",
+  "settings.autoResume.commandHeartbeatMinutes": "Command heartbeat",
+  "settings.autoResume.commandHeartbeatMinutesDescription":
+    "While the model waits on a running command, one wait lasts this long and each expiry sends it a progress reminder, instead of a request every 30 seconds. Moving long-running commands to the background is unchanged.",
+  "settings.autoResume.compactHoldBeforeResetEnabled": "Skip compaction near a quota reset",
+  "settings.autoResume.compactHoldBeforeResetEnabledDescription":
+    "When exactly one task is running and a quota reset is close, hold auto-compact until after the reset so it does not use up quota that is about to come back.",
+  "settings.autoResume.compactHoldBeforeResetMinutes": "Start holding this long before the reset",
+  "settings.autoResume.compactHoldBeforeResetMinutesDescription":
+    "Auto-compact is held once a quota reset is this close, and resumes after the reset.",
+  "settings.autoResume.autoClaimOffersEnabled": "Claim limited-time offers automatically",
+  "settings.autoResume.autoClaimOffersEnabledDescription":
+    "Automatically claim limited-time plan offers, such as free daily or one-time model bonuses.",
+  "settings.autoResume.startPlanAutoSwitchEnabled": "Use Start Plan quota automatically",
+  "settings.autoResume.startPlanAutoSwitchEnabledDescription":
+    "Switch to Start Plan when it has quota for the selected model, and fall back to the paid plan once it is used up.",
+  "settings.autoResume.minutesValue": "{minutes} min",
   "settings.taskAutoArchiveDays": "Archive retention",
   "settings.taskAutoArchiveDaysDescription":
     "A session becomes eligible for auto-archive only after its last update is older than this window.",
@@ -6661,6 +6677,8 @@ const enUS: Record<string, string> = {
   "chat.contextUsage.autoCompact": "Auto-compact",
   "chat.contextUsage.autoCompactAt": "Compact when context reaches",
   "chat.contextUsage.autoCompactAtAuto": "Auto",
+  "chat.contextUsage.autoCompactStepDown": "Compact earlier",
+  "chat.contextUsage.autoCompactStepUp": "Compact later",
   "chat.contextUsage.breakdown": "Context sources",
   "chat.contextUsage.breakdown.messages": "Messages",
   "chat.contextUsage.breakdown.systemPrompt": "System prompt",

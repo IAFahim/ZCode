@@ -378,10 +378,12 @@ export interface AppSettings {
   /** 上下文接近窗口上限时是否自动压缩并继续；默认开启。 */
   autoCompactEnabled?: boolean;
   /**
-   * 自动压缩触发点（context bar 百分比 50–100）；100 = 自动（统一算法，尽量晚）。
-   * 新建或冷恢复时读取，已有 Runtime 保持原策略。
+   * 自动压缩触发点（context bar 百分比 5–100）；100 = 自动（统一算法，尽量晚）。
+   * 新建或冷恢复时读取，已有 Runtime 保持原策略。低于 64k token 的触发点由 UI 按窗口大小拦住。
    */
   autoCompactThresholdPercent?: number;
+  /** 命令心跳间隔（毫秒，60_000–7_200_000）；缺省 900_000。新建或冷恢复 Runtime 时读取。 */
+  commandHeartbeatMs?: number;
   // 配额守护与自动续跑（docs/quota-watchdog/spec.md §3.5）；缺省按 schema 默认值兼容。
   /** 任务失败后是否自动等待额度重置/按阶梯重试并续跑；默认开启。 */
   autoResumeEnabled?: boolean;
@@ -391,6 +393,19 @@ export interface AppSettings {
   quotaWatchThresholdPercent?: number;
   /** 同一 task 连续自动续跑上限（1–20）；默认 5。 */
   autoResumeMaxConsecutive?: number;
+  /** 重置前压缩保持：重置前 N 分钟内且恰好只有一个任务在跑时，自动压缩等到重置之后；默认开启。 */
+  compactHoldBeforeResetEnabled?: boolean;
+  /** 重置前压缩保持的时间窗口（分钟 1–120）；默认 20。 */
+  compactHoldBeforeResetMinutes?: number;
+  /**
+   * 命令心跳：模型等待运行中的命令时，一次等待的时长（分钟 1–120）。每次到期向模型提示一次进度，
+   * 取代原先每 30 秒一次的请求；默认 15。不改变命令转入后台的时机（Bash 默认 120 秒）。
+   */
+  commandHeartbeatMinutes?: number;
+  /** 是否自动领取限时套餐权益（每日/一次性模型加赠）；默认开启。 */
+  autoClaimOffersEnabled?: boolean;
+  /** 所选模型在 Start Plan 有额度时自动改用 Start Plan，用尽后回落付费套餐；默认开启。 */
+  startPlanAutoSwitchEnabled?: boolean;
   /** Agent 回复语言（自由文本，未设置时跟随对话语言）；只由 Main 写入，见 docs/i18n/agent-reply-language.md。 */
   replyLanguage?: string;
   onboardingOccupation?:

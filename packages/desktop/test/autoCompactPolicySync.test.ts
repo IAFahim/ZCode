@@ -19,7 +19,7 @@ type Deps = AutoCompactPolicySyncDeps & {
   lifecycle: Map<string, { state: string } | null>;
 };
 
-function createHarness() {
+function createHarness(extra: Partial<AutoCompactPolicySyncDeps> = {}) {
   const deps = {
     settings: { autoCompactEnabled: true, autoCompactThresholdPercent: 100 },
     candidates: [] as Array<{ workspacePath: string; sessionId: string }>,
@@ -40,6 +40,7 @@ function createHarness() {
       return state;
     }),
     sendPolicy: vi.fn(async () => {}),
+    ...extra,
   };
   const sync = createAutoCompactPolicySync(deps as unknown as AutoCompactPolicySyncDeps);
   return { deps: deps as unknown as Deps, sync };
@@ -220,5 +221,72 @@ describe("autoCompactPolicySync.syncOnTurnStart（会话开始新一轮）", () 
     await sync.syncOnTurnStart(target("cold"));
 
     expect(deps.sendPolicy).not.toHaveBeenCalled();
+  });
+});
+
+describe("重置前压缩保持（getCompactHold）", () => {
+  it("保持期内忽略用户阈值，下发统一算法；关闭开关仍然生效", () => {
+    const settings = { autoCompactEnabled: true, autoCompactThresholdPercent: 80 };
+    expect(resolveAutoCompactPolicy(settings, true)).toEqual({ enabled: true });
+    expect(resolveAutoCompactPolicy(settings, false)).toEqual({
+      enabled: true,
+      usagePercentTrigger: 80,
+    });
+    expect(
+      resolveAutoCompactPolicy(
+        { autoCompactEnabled: false, autoCompactThresholdPercent: 80 },
+        true,
+      ),
+    ).toEqual({ enabled: false });
+    // 5 是新的下限：原样下发。
+    expect(
+      resolveAutoCompactPolicy({ autoCompactEnabled: true, autoCompactThresholdPercent: 5 }),
+    ).toEqual({ enabled: true, usagePercentTrigger: 5 });
+  });
+
+  it("进入保持 → 在跑的会话立刻改按统一算法；保持结束 → 立刻恢复用户阈值", async () => {
+    const hold = { value: false };
+    const { deps, sync } = createHarness({ getCompactHold: () => hold.value });
+    deps.candidates = [target("a")];
+    deps.activity.set("a", { phase: "running" });
+    deps.settings.autoCompactThresholdPercent = 80;
+
+    await sync.syncLiveSessions();
+    expect(deps.sendPolicy).toHaveBeenLastCalledWith(target("a"), {
+      enabled: true,
+      usagePercentTrigger: 80,
+    });
+
+    hold.value = true;
+    await sync.syncLiveSessions();
+    expect(deps.sendPolicy).toHaveBeenLastCalledWith(target("a"), { enabled: true });
+
+    // 保持状态没变：不重复下发。
+    await sync.syncLiveSessions();
+    expect(deps.sendPolicy).toHaveBeenCalledTimes(2);
+
+    hold.value = false;
+    await sync.syncLiveSessions();
+    expect(deps.sendPolicy).toHaveBeenCalledTimes(3);
+    expect(deps.sendPolicy).toHaveBeenLastCalledWith(target("a"), {
+      enabled: true,
+      usagePercentTrigger: 80,
+    });
+  });
+
+  it("保持期内新一轮开始：按保持期的策略补发，而不是用户阈值", async () => {
+    const hold = { value: false };
+    const { deps, sync } = createHarness({ getCompactHold: () => hold.value });
+    deps.activity.set("s", { phase: "running" });
+    deps.settings.autoCompactThresholdPercent = 80;
+    await sync.syncOnTurnStart(target("s"));
+    expect(deps.sendPolicy).toHaveBeenLastCalledWith(
+      target("s"),
+      expect.objectContaining({ usagePercentTrigger: 80 }),
+    );
+
+    hold.value = true;
+    await sync.syncOnTurnStart(target("s"));
+    expect(deps.sendPolicy).toHaveBeenLastCalledWith(target("s"), { enabled: true });
   });
 });

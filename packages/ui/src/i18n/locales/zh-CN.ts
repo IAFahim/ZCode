@@ -3844,7 +3844,7 @@ const zhCN: Record<string, string> = {
     "任务因额度耗尽或限流失败后，等待额度重置（或按退避重试）并自动继续执行。",
   "settings.autoResume.autoClaimResetCardsEnabled": "自动核销重置卡",
   "settings.autoResume.autoClaimResetCardsEnabledDescription":
-    "额度剩余 ≤1% 时自动核销可用的重置卡（优先五小时卡；周卡保留给你手动决策）。",
+    "额度剩余 ≤1% 时自动核销可用的重置卡（优先五小时卡；没有五小时卡时回退自动核销周卡）。",
   "settings.autoResume.quotaWatchThresholdPercent": "额度观察阈值",
   "settings.autoResume.quotaWatchThresholdPercentDescription":
     "剩余额度降到该百分比后进入自适应观察（越接近 0 检查越频繁）。",
@@ -3852,6 +3852,22 @@ const zhCN: Record<string, string> = {
   "settings.autoResume.autoResumeMaxConsecutiveDescription":
     "同一任务连续自动续跑达到该次数仍无一次成功运行时，停止自动重试。",
   "settings.autoResume.percentValue": "剩余 {percent}%",
+  "settings.autoResume.commandHeartbeatMinutes": "命令心跳",
+  "settings.autoResume.commandHeartbeatMinutesDescription":
+    "模型等待运行中的命令时，一次等待的时长；每次到期向模型提示一次进度，取代原先每 30 秒一次的请求。长命令转入后台的时机不变。",
+  "settings.autoResume.compactHoldBeforeResetEnabled": "临近额度重置时暂缓压缩",
+  "settings.autoResume.compactHoldBeforeResetEnabledDescription":
+    "恰好只有一个任务在运行、且额度重置临近时，把自动压缩推迟到重置之后，免得用掉马上就要恢复的额度。",
+  "settings.autoResume.compactHoldBeforeResetMinutes": "重置前多久开始暂缓",
+  "settings.autoResume.compactHoldBeforeResetMinutesDescription":
+    "距离额度重置不足该时长时暂缓自动压缩，重置后恢复。",
+  "settings.autoResume.autoClaimOffersEnabled": "自动领取限时权益",
+  "settings.autoResume.autoClaimOffersEnabledDescription":
+    "自动领取限时套餐权益，例如每日赠送或一次性的模型加赠额度。",
+  "settings.autoResume.startPlanAutoSwitchEnabled": "自动使用 Start Plan 额度",
+  "settings.autoResume.startPlanAutoSwitchEnabledDescription":
+    "所选模型在 Start Plan 还有额度时自动改用 Start Plan，用尽后回落到付费套餐。",
+  "settings.autoResume.minutesValue": "{minutes} 分钟",
   "settings.taskAutoArchiveDays": "归档保留时长",
   "settings.taskAutoArchiveDaysDescription": "会话最后更新时间早于该时长后，才会进入自动归档候选。",
   "settings.taskAutoArchiveDays.option.3": "3 天后归档",
@@ -6211,6 +6227,8 @@ const zhCN: Record<string, string> = {
   "chat.contextUsage.autoCompact": "自动压缩",
   "chat.contextUsage.autoCompactAt": "上下文达到时压缩",
   "chat.contextUsage.autoCompactAtAuto": "自动",
+  "chat.contextUsage.autoCompactStepDown": "提前压缩",
+  "chat.contextUsage.autoCompactStepUp": "推迟压缩",
   "chat.contextUsage.breakdown": "上下文来源",
   "chat.contextUsage.breakdown.messages": "消息",
   "chat.contextUsage.breakdown.systemPrompt": "系统提示词",

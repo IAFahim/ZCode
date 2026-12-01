@@ -145,7 +145,9 @@ describe("desktop tsup chunk isolation", () => {
     ).toThrow("OSS_PATH_PREFIX must contain one value or match CDN_DOMAIN count");
   });
 
-  it("正式安装包 Agent OTLP 配置应映射为 Main 使用的标准环境字段", () => {
+  it("正式安装包 Agent OTLP 配置应被无条件忽略，即使构建环境提供了完整可用的端点", () => {
+    // 本 fork 的策略：Agent 遥测无条件关闭。以前这里会把 ZCODE_PACKAGED_AGENT_OTEL_* 映射成
+    // Main 使用的标准环境字段；现在任何输入都只能得到空对象，没有 OTLP 地址会被编译进安装包。
     expect(
       resolveBuildPackagedAgentTelemetryEnv({
         ZCODE_ENV: "production",
@@ -153,44 +155,40 @@ describe("desktop tsup chunk isolation", () => {
         ZCODE_PACKAGED_AGENT_OTEL_HEADERS: "x-arms-license-key=write-only",
         ZCODE_PACKAGED_AGENT_OTEL_SERVICE_NAME: "zcode-cli-agent",
       }),
-    ).toEqual({
-      OTEL_EXPORTER_OTLP_ENDPOINT: "https://arms.example.com/otlp",
-      OTEL_EXPORTER_OTLP_HEADERS: "x-arms-license-key=write-only",
-      OTEL_SERVICE_NAME: "zcode-cli-agent",
-      ZCODE_TELEMETRY_RUNTIME_DISTRIBUTION: "packaged",
-    });
+    ).toEqual({});
   });
 
-  it("正式安装包 Agent OTLP 配置不完整或生产环境使用 HTTP 时应阻止构建", () => {
-    expect(() =>
+  it("Agent OTLP 配置残缺或使用 HTTP 时不应再阻断构建", () => {
+    // 旧实现会抛错保证上报链路可用；遥测关闭后这些校验只会无谓地阻断打包。
+    expect(
       resolveBuildPackagedAgentTelemetryEnv({
         ZCODE_ENV: "production",
         ZCODE_PACKAGED_AGENT_OTEL_ENDPOINT: "https://arms.example.com/otlp",
       }),
-    ).toThrow("must be configured together");
-    expect(() =>
+    ).toEqual({});
+    expect(
       resolveBuildPackagedAgentTelemetryEnv({
         ZCODE_ENV: "production",
         ZCODE_PACKAGED_AGENT_OTEL_ENDPOINT: "http://arms.example.com/otlp",
         ZCODE_PACKAGED_AGENT_OTEL_HEADERS: "x-arms-license-key=write-only",
       }),
-    ).toThrow("must use HTTPS in production");
+    ).toEqual({});
   });
 
-  it("release/current 与 Tag 构建缺少 Agent OTLP 配置时应失败，普通开发构建保持 Noop", () => {
+  it("release/current 与 Tag 构建缺少 Agent OTLP 配置时也应成功，与普通开发构建一样保持空对象", () => {
     expect(resolveBuildPackagedAgentTelemetryEnv({})).toEqual({});
-    expect(() =>
+    expect(
       resolveBuildPackagedAgentTelemetryEnv({
         CI: "true",
         CI_COMMIT_BRANCH: "release/current",
       }),
-    ).toThrow("required for release builds");
-    expect(() =>
+    ).toEqual({});
+    expect(
       resolveBuildPackagedAgentTelemetryEnv({
         CI: "true",
         CI_COMMIT_TAG: "v3.6.0",
       }),
-    ).toThrow("required for release builds");
+    ).toEqual({});
   });
 
   it("安装包身份与后端环境作为两个编译期常量注入每个 bundle", () => {
@@ -203,8 +201,13 @@ describe("desktop tsup chunk isolation", () => {
     }
   });
 
-  it("Agent OTLP 部署默认值只应编译进 Main bundle", () => {
-    expect(getDefines("main")).toHaveProperty("__ZCODE_PACKAGED_AGENT_TELEMETRY_ENV__");
+  it("Agent OTLP 部署默认值只应编译进 Main bundle，且固定为空对象", () => {
+    // define 必须保留：Main 侧的 resolvePackagedAgentTelemetryEnv 以它为唯一输入。
+    // 值固定为 "{}"，所以即使构建环境带有 OTLP 端点，安装包里也没有任何地址可下发。
+    const mainDefines = getDefines("main");
+    const packagedAgentTelemetryEnv = mainDefines.__ZCODE_PACKAGED_AGENT_TELEMETRY_ENV__;
+    expect(packagedAgentTelemetryEnv).toBe("{}");
+    expect(JSON.parse(packagedAgentTelemetryEnv ?? "null")).toEqual({});
     expect(getDefines("host")).not.toHaveProperty("__ZCODE_PACKAGED_AGENT_TELEMETRY_ENV__");
     expect(getDefines("preload")).not.toHaveProperty("__ZCODE_PACKAGED_AGENT_TELEMETRY_ENV__");
   });

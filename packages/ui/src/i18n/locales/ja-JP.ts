@@ -3776,6 +3776,23 @@ const jaJP: Record<string, string> = {
   "settings.taskAutoArchiveDays.option.7": "7 日後にアーカイブ",
   "settings.taskAutoArchiveDays.option.14": "14 日後にアーカイブ",
   "settings.taskAutoArchiveDays.option.30": "30 日後にアーカイブ",
+  // Quota watchdog auto-resume (new keys only; the original four rows fall back to en-US)
+  "settings.autoResume.commandHeartbeatMinutes": "コマンドのハートビート",
+  "settings.autoResume.commandHeartbeatMinutesDescription":
+    "モデルが実行中のコマンドを待つとき、1 回の待機が続く時間です。期限ごとに進捗を伝えるので、30 秒ごとのリクエストは不要になります。長いコマンドがバックグラウンドに移るタイミングは変わりません。",
+  "settings.autoResume.compactHoldBeforeResetEnabled": "クォータのリセット直前は圧縮を待機",
+  "settings.autoResume.compactHoldBeforeResetEnabledDescription":
+    "実行中のタスクが 1 つだけで、クォータのリセットが近いときは、まもなく戻るクォータを使い切らないよう、自動圧縮をリセット後まで待ちます。",
+  "settings.autoResume.compactHoldBeforeResetMinutes": "リセットの何分前から待機するか",
+  "settings.autoResume.compactHoldBeforeResetMinutesDescription":
+    "クォータのリセットがこの時間まで近づくと自動圧縮を待機し、リセット後に再開します。",
+  "settings.autoResume.autoClaimOffersEnabled": "期間限定の特典を自動で受け取る",
+  "settings.autoResume.autoClaimOffersEnabledDescription":
+    "毎日の無料特典や 1 回限りのモデルボーナスなど、期間限定のプラン特典を自動で受け取ります。",
+  "settings.autoResume.startPlanAutoSwitchEnabled": "Start Plan のクォータを自動で使用",
+  "settings.autoResume.startPlanAutoSwitchEnabledDescription":
+    "選択したモデルに Start Plan のクォータがあれば自動で Start Plan に切り替え、使い切ったら有料プランに戻します。",
+  "settings.autoResume.minutesValue": "{minutes} 分",
   "settings.dataBaseDir": "データの保存先",
   "settings.dataBaseDirDescription":
     "アプリデータのルートディレクトリ（デフォルトはユーザーのホームディレクトリ）。既存のデータは新しい場所にコピーされます。.zcode/v2 のサフィックスは変更できません。",
@@ -6308,6 +6325,8 @@ const jaJP: Record<string, string> = {
   "chat.reasoning.durationSeconds": "{seconds} 秒",
   "chat.contextUsage": "コンテキスト使用量 {used} / {total}",
   "chat.contextUsage.title": "コンテキストウィンドウ",
+  "chat.contextUsage.autoCompactStepDown": "早めに圧縮",
+  "chat.contextUsage.autoCompactStepUp": "遅めに圧縮",
   "chat.contextUsageDescription":
     "プロンプトのテキスト、ツール呼び出し、応答はすべてこのコンテキストウィンドウを共有します。",
   "chat.contextUsage.cacheHitRate": "平均キャッシュヒット率",

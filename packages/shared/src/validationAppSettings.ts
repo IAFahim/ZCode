@@ -591,13 +591,25 @@ const appSettingsObjectSchema = z.object({
   memoryEnabled: z.boolean().default(false),
   // 自动压缩（新建或冷恢复 Session 时读取，变更时经 Host 即时下发到 live 会话，
   // 见 protocol.ts 注释）；默认开启 + 100（统一算法）。阈值档位见 contextUsage.tsx。
+  // 下限 5：context 面板的 −/+ 步进按 5% 粒度取值，低于 64k token 的触发点由 UI 侧按窗口大小拦住。
   autoCompactEnabled: z.boolean().default(true),
-  autoCompactThresholdPercent: z.number().int().min(10).max(100).default(100),
+  autoCompactThresholdPercent: z.number().int().min(5).max(100).default(100),
   // 配额守护与自动续跑（docs/quota-watchdog/spec.md §3.5）：全部 opt-out，全关 = 零行为变化。
   autoResumeEnabled: z.boolean().default(true),
   autoClaimResetCardsEnabled: z.boolean().default(true),
   quotaWatchThresholdPercent: z.number().int().min(1).max(50).default(10),
   autoResumeMaxConsecutive: z.number().int().min(1).max(20).default(5),
+  // 重置前压缩保持：额度重置前 N 分钟内且恰好只有一个任务在跑时，自动压缩等到重置之后再做，
+  // 避免压缩消耗的请求额度落在即将重置的周期里。
+  compactHoldBeforeResetEnabled: z.boolean().default(true),
+  compactHoldBeforeResetMinutes: z.number().int().min(1).max(120).default(20),
+  // 命令心跳：模型等待运行中的命令时一次等待多久（分钟）；每次到期提示一次进度，取代每 30 秒一次的请求。
+  // 不改变命令转入后台的时机（Bash 默认 120 秒）。
+  commandHeartbeatMinutes: z.number().int().min(1).max(120).default(15),
+  // 限时套餐权益（每日/一次性模型加赠）自动领取。
+  autoClaimOffersEnabled: z.boolean().default(true),
+  // 所选模型在 Start Plan 有额度时自动改用 Start Plan；用尽后回落到付费套餐。
+  startPlanAutoSwitchEnabled: z.boolean().default(true),
   // 手改出的非法值（空串、超长）按未设置处理，不能让这一项把整份设置读坏。
   replyLanguage: replyLanguageSchema.optional().catch(undefined),
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).default([]),
@@ -719,11 +731,16 @@ export const appSettingsPatchSchema = z.object({
   proactiveSuggestionsEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   autoCompactEnabled: z.boolean().optional(),
-  autoCompactThresholdPercent: z.number().int().min(10).max(100).optional(),
+  autoCompactThresholdPercent: z.number().int().min(5).max(100).optional(),
   autoResumeEnabled: z.boolean().optional(),
   autoClaimResetCardsEnabled: z.boolean().optional(),
   quotaWatchThresholdPercent: z.number().int().min(1).max(50).optional(),
   autoResumeMaxConsecutive: z.number().int().min(1).max(20).optional(),
+  compactHoldBeforeResetEnabled: z.boolean().optional(),
+  compactHoldBeforeResetMinutes: z.number().int().min(1).max(120).optional(),
+  commandHeartbeatMinutes: z.number().int().min(1).max(120).optional(),
+  autoClaimOffersEnabled: z.boolean().optional(),
+  startPlanAutoSwitchEnabled: z.boolean().optional(),
   replyLanguage: replyLanguageSchema.optional(),
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).optional(),
   lastActiveWorkspace: appWorkspaceSessionEntrySchema.nullable().optional(),

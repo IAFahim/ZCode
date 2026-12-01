@@ -54,6 +54,11 @@ import {
   type ChatStartPlanBalanceConfig,
 } from "@/chat-input-toolbar/StartPlanContextBalance.js";
 import { runContextPanelActionWithClose } from "@/chat-input-toolbar/contextPanelAction.js";
+import {
+  MIN_AUTO_COMPACT_THRESHOLD_TOKENS,
+  resolveAutoCompactThresholdSteps,
+} from "@/chat-input-toolbar/autoCompactThresholdSteps.js";
+import { AutoCompactThresholdStepper } from "@/chat-input-toolbar/AutoCompactThresholdStepper.js";
 import { coordinateCodingPlanQuotaResetAutoPlay } from "@/chat-input-toolbar/codingPlanQuotaResetAutoPlay.js";
 import { formatCompactTokenNumber } from "@/lib/tokenNumberFormat.js";
 import {
@@ -236,11 +241,8 @@ export function getContextCompressionCommand(_provider: ZCodeProvider): string {
 const AUTO_COMPACT_THRESHOLD_OPTIONS = [100, 90, 75, 50, 30, 20, 10] as const;
 /** 窗口大小未知时只提供对任何窗口都安全的档位。 */
 const AUTO_COMPACT_SAFE_OPTIONS = new Set<number>([100, 90, 75, 50]);
-/**
- * 低于该 token 数的触发点不提供：压缩后的基线（系统提示 + 工具定义 + 摘要）通常已有几万 token，
-// 阈值低于基线会在每个模型步反复触发压缩（上游有 rapid-refill 熔断，但白白浪费一次压缩）。
- */
-const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 64_000;
+// 固定档位之外的值（如 25%）由 −/+ 步进到达，边界与触发点的 token 下限
+// （MIN_AUTO_COMPACT_THRESHOLD_TOKENS）统一在 autoCompactThresholdSteps.ts，避免两处各写一份。
 
 // 自动/运营完成（startedAt 为空）当前生效的 used_at；手动完成不进入触发器交互。
 function resolveAutomaticCompletedAt(entry: CodingPlanQuotaResetUiEntry | null): number | null {
@@ -287,7 +289,28 @@ export function ChatContextUsage({
   // settings 未加载完成时按默认（开启/100）渲染，避免闪烁错误状态。
   const { settings: autoCompactSettings, update: updateAutoCompactSettings } = useSettings();
   const autoCompactEnabled = autoCompactSettings?.autoCompactEnabled !== false;
-  const autoCompactThresholdPercent = autoCompactSettings?.autoCompactThresholdPercent ?? 100;
+  const autoCompactThresholdSettingPercent = autoCompactSettings?.autoCompactThresholdPercent;
+  // 步进按钮连点：设置写回是异步的，若每次都从已落盘的旧值出发会重复算出同一个目标（连点丢步）。
+  // 先把目标值记为本地值立即走一步；设置快照一变化（追平目标，或被别处改走）就撤销，回到以落盘值为准。
+  const [autoCompactStepTarget, setAutoCompactStepTarget] = useState<number | null>(null);
+  const appliedAutoCompactThresholdRef = useRef(autoCompactThresholdSettingPercent);
+  const autoCompactThresholdPercent =
+    autoCompactStepTarget ?? autoCompactThresholdSettingPercent ?? 100;
+  useEffect(() => {
+    if (appliedAutoCompactThresholdRef.current === autoCompactThresholdSettingPercent) return;
+    appliedAutoCompactThresholdRef.current = autoCompactThresholdSettingPercent;
+    setAutoCompactStepTarget(null);
+  }, [autoCompactThresholdSettingPercent]);
+  const handleAutoCompactThresholdStep = useCallback(
+    (percent: number) => {
+      setAutoCompactStepTarget(percent);
+      // 写回失败时撤销本地目标值，步进器回到真实的已落盘值；同时避免 void 掉的 Promise 变成未处理拒绝。
+      updateAutoCompactSettings({ autoCompactThresholdPercent: percent }).catch(() => {
+        setAutoCompactStepTarget(null);
+      });
+    },
+    [updateAutoCompactSettings],
+  );
   const [contextOpen, setContextOpen] = useState(false);
   const [contextAccessRefreshing, setContextAccessRefreshing] = useState(false);
   const [quotaResetDialogOpen, setQuotaResetDialogOpen] = useState(false);
@@ -339,6 +362,11 @@ export function ChatContextUsage({
     }
     return pct === 100 || (windowTokens * pct) / 100 >= MIN_AUTO_COMPACT_THRESHOLD_TOKENS;
   });
+  // −/+ 步进按同一窗口取下限（窗口未知时夹到安全区间），到边界的按钮禁用。
+  const autoCompactThresholdSteps = resolveAutoCompactThresholdSteps(
+    autoCompactThresholdPercent,
+    renderableTaskUsage?.size,
+  );
   const codingPlanUsageRemainingWithClose = useMemo<
     ChatCodingPlanUsageRemainingConfig | undefined
   >(() => {
@@ -1041,9 +1069,17 @@ export function ChatContextUsage({
               {autoCompactEnabled ? (
                 // 档位最多 7 个：标签与档位分行、档位可换行，窄面板下不会溢出悬浮卡片。
                 <div className="space-y-1.5 text-ui-sm">
-                  <span className="block text-foreground-subtle">
-                    {intl.formatMessage({ id: "chat.contextUsage.autoCompactAt" })}
-                  </span>
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-foreground-subtle">
+                      {intl.formatMessage({ id: "chat.contextUsage.autoCompactAt" })}
+                    </span>
+                    {/* 固定档位之外的值（如 25%）由步进到达；当前值原样展示，100 显示为 Auto。 */}
+                    <AutoCompactThresholdStepper
+                      intl={intl}
+                      onStep={handleAutoCompactThresholdStep}
+                      steps={autoCompactThresholdSteps}
+                    />
+                  </div>
                   <div className="flex flex-wrap items-center gap-1">
                     {autoCompactThresholdOptions.map((pct) => (
                       <button

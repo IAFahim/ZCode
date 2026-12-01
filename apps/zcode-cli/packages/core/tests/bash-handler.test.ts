@@ -1620,6 +1620,50 @@ describe("bashHandler", () => {
     },
   );
 
+  // executor 对没有自带 timeout 策略的工具用 300000ms 兜底（executor/impl.ts）。Bash 条目自带策略，
+  // resolveTimeoutBudgetMs 又先于兜底值解析，所以宿主把 defaultTimeoutMs 提到 15 分钟时，deadline
+  // 必须跟着到「解析出的 bash 超时 + 6 s cleanup grace」：转后台发生在超时那一刻，deadline 早于它
+  // 就会把本该转后台的命令判成 ToolTimeout。
+  it.each([
+    { maxTimeoutMs: 900_000, explicitTimeoutMs: undefined, expectedDeadlineMs: 906_000 },
+    { maxTimeoutMs: 3_600_000, explicitTimeoutMs: undefined, expectedDeadlineMs: 906_000 },
+    { maxTimeoutMs: 3_600_000, explicitTimeoutMs: 3_600_000, expectedDeadlineMs: 3_606_000 },
+  ])(
+    "keeps the executor deadline at the resolved bash timeout ($maxTimeoutMs / $explicitTimeoutMs)",
+    async ({ maxTimeoutMs, explicitTimeoutMs, expectedDeadlineMs }) => {
+      let capturedRequest: ExecutionRequest | undefined;
+      const entry = createBashToolEntry({
+        bashTimeoutPolicy: { defaultTimeoutMs: 900_000, maxTimeoutMs },
+      });
+      const executionPort: ExecutionPort = {
+        async run(request) {
+          capturedRequest = request;
+          return executionResult({ status: "completed", exitCode: 0 });
+        },
+      };
+      const toolInput = {
+        command: "long build",
+        ...(explicitTimeoutMs === undefined ? {} : { timeout: explicitTimeoutMs }),
+      };
+
+      await entry.handler(toolInput, contextWith(executionPort));
+
+      // 转后台计时器用的就是请求超时；executor 的 deadline 不早于它。
+      const deadlineMs = resolveTimeoutMs(entry, toolInput, 300_000);
+      expect(deadlineMs).toBeGreaterThanOrEqual(900_000);
+      expect(deadlineMs).toBe(expectedDeadlineMs);
+      expect(deadlineMs).toBeGreaterThanOrEqual((capturedRequest?.timeoutMs ?? 0) + 6_000);
+    },
+  );
+
+  it("tells the model in the tool description that a timed-out foreground command keeps running", () => {
+    const description = createBashToolEntry({}).metadata.description ?? "";
+    expect(description).toContain(
+      "A foreground command that reaches it is moved to the background and keeps running",
+    );
+    expect(description).toContain("TaskOutput (block=true, no short timeout)");
+  });
+
   it("returns separate stdout and stderr artifact paths", async () => {
     const executionPort: ExecutionPort = {
       async run() {

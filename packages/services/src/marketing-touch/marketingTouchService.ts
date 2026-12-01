@@ -13,12 +13,6 @@ import type { IMarketingTouchService } from "#src/marketing-touch/marketingTouch
 const localeSchema = z.enum(SUPPORTED_LOCALES);
 // 序号属于本次服务进程启动，不能随组件、账号或服务实例重建而归零。
 let bootRequestSeq = 0;
-const reportSchema = z.object({
-  locale: localeSchema,
-  scope: z.string().uuid(),
-  campaignId: z.string().trim().min(1).max(128),
-  actionType: z.enum(["confirm", "cancel"]),
-});
 
 export function createMarketingTouchService(options: {
   apiClient: ApiClient;
@@ -64,23 +58,12 @@ export function createMarketingTouchService(options: {
       options.onSnapshot?.(snapshot);
       return { ...snapshot, scope: identity.scope };
     },
-    async report(input) {
-      const parsed = reportSchema.parse(input);
-      const identity = await context(parsed.locale);
-      // 领取期间账号可能已切换；禁止把旧操作用新凭据上报，也不向 UI 暴露凭据。
-      if (identity.scope !== parsed.scope) throw new Error("marketing_identity_changed");
-      const response = await readApiJson<unknown>(
-        options.apiClient,
-        new URL("/api/v1/marketing/touch/action", options.baseUrl).href,
-        {
-          method: "POST",
-          headers: { ...identity.headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ campaign_id: parsed.campaignId, action_type: parsed.actionType }),
-          timeoutMs: 15_000,
-          redirect: "error",
-        },
-      );
-      z.object({ code: z.literal(0) }).parse(response);
+    async report(_input) {
+      // 本 fork 的策略：不向服务端回传用户对营销活动「确认 / 取消」的操作 —— 这是行为埋点，
+      // 不是产品功能。方法、参数与返回形状保持不变（仍 resolve 为 void），UI 侧的
+      // fire-and-forget 调用不受影响，也不需要它区分「已上报」与「未上报」。
+      // 拉取投放列表的 GET（上方 query）是限时活动横幅/弹窗的数据来源，属于产品功能，继续保留。
+      return;
     },
   };
 }

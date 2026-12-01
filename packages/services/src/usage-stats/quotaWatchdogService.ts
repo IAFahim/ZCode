@@ -2,6 +2,8 @@ import {
   normalizeQuotaWatchdogSettings,
   QUOTA_WATCHDOG_DEFAULT_SETTINGS,
   type CodingPlanResetScopeRequest,
+  type ManualClaimPlanClaimResult,
+  type ManualClaimPlanPreview,
   type QuotaWatchdogSettings,
   type QuotaWatchdogStatus,
   type ResumeIntent,
@@ -10,17 +12,22 @@ import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import { ResumeIntentRepo } from "#src/session/resumeIntentRepo.js";
 import type { ISettingService } from "#src/setting/setting.js";
 import type { AutoResumeFailureReport, IUsageStatsService } from "./usageStats.js";
+import { createOfferAutoClaim, type OfferAutoClaim } from "./offerAutoClaim.js";
 import {
   computeWakeDelayMs,
   createInitialWatchdogStatus,
+  hasQuotaResetPassed,
+  mergePromisedResetTime,
   observeQuotaUsage,
   RESUME_AFTER_CLAIM_DELAY_MS,
   RESUME_ACTIVE_DEFER_MS,
   RESUME_CLAIM_COOLDOWN_MS,
   resolveClaimTarget,
+  shouldSaveCardForReset,
   transitionOnObservationError,
   transitionWatchdogState,
   watchdogPollDelayMs,
+  type QuotaUsageObservation,
   type WatchdogRuntimeStatus,
 } from "./quotaWatchdogDomain.js";
 import {
@@ -70,6 +77,10 @@ const MIN_TICK_DELAY_MS = 1_000;
 const MAX_TICK_DELAY_MS = 5 * 60_000;
 /** checkpoint 单行 key（quota_watchdog_checkpoint 表）。 */
 const CHECKPOINT_KEY = "watchdog";
+/** 限时权益自动领取状态的 checkpoint key（同一张表，另一行）。 */
+export const OFFER_CHECKPOINT_KEY = "offer-claims";
+/** 启动后首次检查限时权益前的等待（给登录态恢复留时间）。 */
+export const OFFER_INITIAL_DELAY_MS = 15_000;
 
 interface WatchdogCheckpointPayload {
   status: WatchdogRuntimeStatus;
@@ -81,6 +92,13 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 限时权益（手动领取套餐）的领取端口；由宿主接到 Coding Plan 订阅服务上。 */
+export interface QuotaWatchdogOfferPort {
+  /** 当前账号可领取的套餐（预览接口）。 */
+  listPlans: () => Promise<ManualClaimPlanPreview[]>;
+  claimPlan: (planId: string) => Promise<ManualClaimPlanClaimResult>;
+}
+
 export interface QuotaWatchdogServiceDeps {
   usageStatsService: IUsageStatsService;
   resumeIntentRepo: ResumeIntentRepo;
@@ -88,6 +106,10 @@ export interface QuotaWatchdogServiceDeps {
   dispatch: QuotaResumeDispatchPort;
   /** 解析当前 Coding Plan reset scope（preferredProviderId + accountAccess）；无连接时 null。 */
   resolveResetScope: () => Promise<CodingPlanResetScopeRequest | null>;
+  /** 限时权益自动领取（可选：未提供时该项功能不启动）。 */
+  offers?: QuotaWatchdogOfferPort;
+  /** 领取成功后的联动（刷新 provider 视图，让新权益立即出现在用量里）。 */
+  onOfferClaimed?: (plan: ManualClaimPlanPreview) => void | Promise<void>;
   now?: () => number;
   /** 无归因结局等待 detector 权威归因的宽限（测试注入）。 */
   outcomeAttributionGraceMs?: number;
@@ -112,6 +134,14 @@ export class QuotaWatchdogService {
   /** 上次观测到的可认领卡事实；status 拉取失败时复用，避免误判落到 waiting_reset。 */
   private lastClaimableCard = false;
   private readonly readSettings: () => Promise<QuotaWatchdogSettings>;
+  /** 最近一次带快照的额度观测（供宿主其它模块复用，免得重复拉快照）。 */
+  private lastObservation: { at: number; usage: QuotaUsageObservation } | null = null;
+  /** 本轮耗尽期间报告承诺过的最早重置时刻（额度不再耗尽时清空）。 */
+  private promisedResetAt: number | null = null;
+  /** 限时权益自动领取；未提供端口时为 null。 */
+  private readonly offerAutoClaim: OfferAutoClaim | null;
+  private offerTimer: NodeJS.Timeout | null = null;
+  private offerChecking = false;
 
   constructor(private readonly deps: QuotaWatchdogServiceDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -124,6 +154,7 @@ export class QuotaWatchdogService {
           autoClaimResetCardsEnabled: raw.autoClaimResetCardsEnabled,
           quotaWatchThresholdPercent: raw.quotaWatchThresholdPercent,
           autoResumeMaxConsecutive: raw.autoResumeMaxConsecutive,
+          autoClaimOffersEnabled: raw.autoClaimOffersEnabled,
         });
       } catch (error) {
         serviceLogger.warn("watchdog settings read failed, using defaults", {
@@ -157,6 +188,33 @@ export class QuotaWatchdogService {
       now: this.now,
       outcomeAttributionGraceMs: deps.outcomeAttributionGraceMs,
     });
+    this.offerAutoClaim = deps.offers
+      ? createOfferAutoClaim({
+          listPlans: deps.offers.listPlans,
+          claimPlan: deps.offers.claimPlan,
+          readEnabled: async () => {
+            try {
+              return (await deps.settingService.get()).autoClaimOffersEnabled !== false;
+            } catch (error) {
+              // 读不到设置就不动：领取是一次对外写操作，不凭默认值行事。
+              serviceLogger.warn("offer claim setting read failed, skipping", {
+                error: toErrorMessage(error),
+              });
+              return false;
+            }
+          },
+          loadState: async () => {
+            const raw = await deps.resumeIntentRepo.getCheckpoint(OFFER_CHECKPOINT_KEY);
+            return raw ? (JSON.parse(raw) as unknown) : null;
+          },
+          saveState: (state) =>
+            deps.resumeIntentRepo.setCheckpoint(OFFER_CHECKPOINT_KEY, JSON.stringify(state), {
+              now: this.now(),
+            }),
+          ...(deps.onOfferClaimed ? { onClaimed: deps.onOfferClaimed } : {}),
+          now: this.now,
+        })
+      : null;
   }
 
   /** Host 启动恢复：回收上一进程的全部 dispatched 行 + 重挂 checkpoint，再启动循环。 */
@@ -187,6 +245,7 @@ export class QuotaWatchdogService {
       });
     }
     this.ensureLoop();
+    this.scheduleOfferCheck(OFFER_INITIAL_DELAY_MS);
   }
 
   dispose(): void {
@@ -194,6 +253,10 @@ export class QuotaWatchdogService {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.offerTimer) {
+      clearTimeout(this.offerTimer);
+      this.offerTimer = null;
     }
     this.tracker.dispose();
   }
@@ -253,10 +316,46 @@ export class QuotaWatchdogService {
 
   /**
    * 立即执行一轮观测/核销/派发（唤醒、网络恢复、设置变更等外部事件时调用）；
-   * 正在执行时直接返回，由那一轮的收尾负责重排。
+   * 正在执行时直接返回，由那一轮的收尾负责重排。限时权益也顺带看一眼（未到检查时刻则跳过）。
    */
   async wake(): Promise<void> {
+    this.scheduleOfferCheck(0);
     await this.tick();
+  }
+
+  /**
+   * 最近 maxAgeMs 内的一次额度观测（有快照才算）；没有则 null。
+   * 供重置前压缩保持等宿主模块复用，避免各自再拉一次快照。
+   */
+  getRecentQuotaUsage(maxAgeMs: number): QuotaUsageObservation | null {
+    const last = this.lastObservation;
+    if (!last || this.now() - last.at > maxAgeMs) return null;
+    return last.usage;
+  }
+
+  // ---- 限时权益自动领取（节奏见 offerAutoClaim） ----
+
+  private scheduleOfferCheck(delayMs: number): void {
+    if (this.disposed || !this.offerAutoClaim) return;
+    if (this.offerTimer) clearTimeout(this.offerTimer);
+    this.offerTimer = setTimeout(() => {
+      this.offerTimer = null;
+      void this.runOfferCheck();
+    }, delayMs);
+  }
+
+  private async runOfferCheck(): Promise<void> {
+    const offers = this.offerAutoClaim;
+    if (!offers || this.disposed || this.offerChecking) return;
+    this.offerChecking = true;
+    try {
+      await offers.check();
+    } catch (error) {
+      serviceLogger.warn("offer check failed", { error: toErrorMessage(error) });
+    } finally {
+      this.offerChecking = false;
+    }
+    this.scheduleOfferCheck(offers.nextCheckDelayMs());
   }
 
   // ---- 观测与状态机 ----
@@ -276,6 +375,10 @@ export class QuotaWatchdogService {
         observation.scope ?? undefined,
       );
       observation.usage = observeQuotaUsage(observation.snapshot);
+      this.lastObservation = { at: this.now(), usage: observation.usage };
+      this.promisedResetAt = observation.usage.exhausted
+        ? mergePromisedResetTime(this.promisedResetAt, observation.usage.nextResetTime, this.now())
+        : null;
     } catch (error) {
       serviceLogger.warn("entitlement snapshot failed", { error: toErrorMessage(error) });
     }
@@ -343,6 +446,33 @@ export class QuotaWatchdogService {
     if (!scope || !resetSnapshot || !this.claim.canRequest()) return false;
     if (this.status.state === "claiming") {
       const resetType = resolveClaimTarget(resetSnapshot, now);
+      const { nextResetTime } = observation.usage;
+      const promisedResetAt = this.promisedResetAt;
+      if (
+        resetType === "FIVE_HOUR" &&
+        (shouldSaveCardForReset(nextResetTime, now) || shouldSaveCardForReset(promisedResetAt, now))
+      ) {
+        // 免费重置就在眼前（或刚过、报告滞后）：不烧 5 小时卡。保持 claiming 观测，重置后状态机自行转 restored。
+        serviceLogger.info("reset is imminent, keeping the reset card", {
+          trigger: "watchdog-claiming",
+          nextResetTime,
+          promisedResetAt,
+        });
+        return false;
+      }
+      if (quotaIntentWaiting && hasQuotaResetPassed(nextResetTime, promisedResetAt, now)) {
+        // 承诺的重置已过、报告却仍显示耗尽：报告不可信（实机两次都是重置后仍显示耗尽十几小时）。
+        // 等待额度的意图会进派发门，由它先用自己的模型真实探测；探测仍失败才核销，额度其实已恢复则不烧卡。
+        serviceLogger.info(
+          "reset passed but report still exhausted, leaving the card to resume gate",
+          {
+            trigger: "watchdog-claiming",
+            nextResetTime,
+            promisedResetAt,
+          },
+        );
+        return false;
+      }
       if (
         resetType &&
         mayClaimCard(this.lastClaimAt, this.bookkeeping.lastQuotaFailureAt, true) &&

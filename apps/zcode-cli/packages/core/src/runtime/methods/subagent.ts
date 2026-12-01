@@ -331,6 +331,7 @@ export function createDefaultSubagentPort(
             // Invalid JSON response；继承父配置可让子 agent 与主链路走同一 streamText 语义。
             modelStreaming: this.config.modelStreaming,
             bashTimeoutPolicy: this.config.bashTimeoutPolicy,
+            commandHeartbeatMs: this.config.commandHeartbeatMs,
             midConversationSystem: this.config.midConversationSystem,
             toolSearch: this.config.toolSearch,
             totalTokensReminder: this.config.totalTokensReminder,

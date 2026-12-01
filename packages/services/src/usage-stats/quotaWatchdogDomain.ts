@@ -626,3 +626,90 @@ export function resolveExhaustedRecheckAt(nextResetTime: number | null, now: num
     nextResetTime === null ? Infinity : Math.max(nextResetTime, now) + RESUME_QUOTA_WAKE_MARGIN_MS;
   return Math.min(resetAt, now + RESUME_QUOTA_MAX_RECHECK_MS);
 }
+
+// ---- 额度报告滞后时的真实探测（纯函数）----
+
+/**
+ * 快照连续显示耗尽超过该时长即不再信任：比任何 5 小时窗口都长。实机（2026-11-30）：
+ * 重置后 12 小时额度报告仍显示耗尽，看门狗每 10 分钟复核一次、干等一整夜，直到报告拉取
+ * 偶然失败（额度"不可知"→ 放行探测）才续跑上。报告不是事实，真实请求才是。
+ */
+export const QUOTA_STALE_SNAPSHOT_AFTER_MS = 5 * 60 * 60_000 + 15 * 60_000;
+/** 探测放行后真实 turn 仍以额度类快速失败：这段时间内不再凭探测放行（退回只看报告 / 等重置）。 */
+export const QUOTA_PROBE_DISTRUST_MS = 60 * 60_000;
+/**
+ * 连续这么多次探测都没得到结论（网络 / 鉴权 / 模型配置等）后，不再让探测挡着核销与续跑：
+ * 退回只看报告的规则（有卡且不在省卡窗口就核销，否则等重置）。探测通道本身坏了时任务不能永远停着。
+ */
+export const QUOTA_PROBE_INCONCLUSIVE_LIMIT = 4;
+
+/**
+ * 快照的"耗尽"是否已不可信：它给出过（或给出）的重置时刻已过（+ 裕量），或该任务已等得比任何
+ * 5 小时窗口都久。为真时调用方应改用真实请求探测（见 gate 的 probeIfReportSuspect），而不是继续等报告。
+ *
+ * promisedResetTime 是报告在重置之前承诺过的时刻：实机（2026-11-30 / 12-01）两次都是重置一过，
+ * 报告就不再带这个时刻（或改带下一个），却继续显示耗尽——只看当前 nextResetTime 会漏判。
+ */
+export function isQuotaSnapshotSuspect(input: {
+  nextResetTime: number | null;
+  /** 报告最近一次承诺的重置时刻；从未给过为 null。 */
+  promisedResetTime: number | null;
+  /** 该 task 开始因"额度耗尽"而等待的时刻；未知为 null。 */
+  waitingSince: number | null;
+  now: number;
+}): boolean {
+  const { nextResetTime, promisedResetTime, waitingSince, now } = input;
+  if (hasQuotaResetPassed(nextResetTime, promisedResetTime, now)) return true;
+  return waitingSince !== null && now - waitingSince >= QUOTA_STALE_SNAPSHOT_AFTER_MS;
+}
+
+/** 报告给出的（或它之前承诺过的）重置时刻已过（+ 裕量）：此时仍显示的"耗尽"不可信。 */
+export function hasQuotaResetPassed(
+  nextResetTime: number | null,
+  promisedResetTime: number | null,
+  now: number,
+): boolean {
+  if (nextResetTime !== null && now >= nextResetTime + RESUME_QUOTA_WAKE_MARGIN_MS) return true;
+  return promisedResetTime !== null && now >= promisedResetTime + RESUME_QUOTA_WAKE_MARGIN_MS;
+}
+
+/**
+ * 本轮耗尽期间报告承诺过的最早重置时刻：只取更早者。报告可能改口到下一个窗口（或不再带
+ * 重置时刻）却继续显示耗尽，改口到更晚不算数。额度不再耗尽时由调用方清空。
+ */
+export function mergePromisedResetTime(
+  promisedResetTime: number | null,
+  nextResetTime: number | null,
+  now: number,
+): number | null {
+  if (nextResetTime === null || nextResetTime <= now) return promisedResetTime;
+  return promisedResetTime === null ? nextResetTime : Math.min(promisedResetTime, nextResetTime);
+}
+
+/**
+ * 探测请求的错误是否属于"额度不可用"（含套餐到期等卡救不了的用量类）。
+ * 其余（网络、鉴权、模型配置）按"其它"处理：短重试，不下结论。
+ */
+export function classifyQuotaProbeError(message: string): "quota" | "other" {
+  const bracketCode = /\[(\d{4})\]/.exec(message)?.[1];
+  if (bracketCode && RESUME_USAGE_LIMIT_CODES.has(bracketCode)) return "quota";
+  return classifyTurnFailure({ message }) === "quota" ? "quota" : "other";
+}
+
+// ---- 重置临近时的省卡规则（纯函数）----
+
+/** 免费重置距现在不超过该时长时不烧 FIVE_HOUR 卡：至多等这十几分钟，远比一张稀缺的卡便宜。 */
+export const CARD_SAVE_BEFORE_RESET_MS = 10 * 60_000;
+/** 重置刚过后的快照滞后窗口：服务端额度已恢复而快照仍显示耗尽时核销，等于白烧一张卡。 */
+export const CARD_SAVE_AFTER_RESET_MS = 3 * 60_000;
+
+/**
+ * FIVE_HOUR 卡是否应留给后面的窗口：now 落在 [nextReset − 10min, nextReset + 3min] 内为真。
+ * 只对 FIVE_HOUR 卡生效（WEEK 卡恢复的是周上限，等 5 小时窗口重置救不了它）。
+ * nextResetTime 未知时不干预，保持既有行为。
+ */
+export function shouldSaveCardForReset(nextResetTime: number | null, now: number): boolean {
+  if (nextResetTime === null || !Number.isFinite(nextResetTime)) return false;
+  const untilReset = nextResetTime - now;
+  return untilReset <= CARD_SAVE_BEFORE_RESET_MS && untilReset >= -CARD_SAVE_AFTER_RESET_MS;
+}

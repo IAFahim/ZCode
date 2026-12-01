@@ -3751,6 +3751,24 @@ const ruRU: Record<string, string> = {
   "settings.taskAutoArchiveDays.option.7": "Архивировать через 7 дней",
   "settings.taskAutoArchiveDays.option.14": "Архивировать через 14 дней",
   "settings.taskAutoArchiveDays.option.30": "Архивировать через 30 дней",
+  // Quota watchdog auto-resume (new keys only; the original four rows fall back to en-US)
+  "settings.autoResume.commandHeartbeatMinutes": "Пульс команды",
+  "settings.autoResume.commandHeartbeatMinutesDescription":
+    "Пока модель ждёт выполняющуюся команду, одно ожидание длится столько времени; по истечении модель получает напоминание о прогрессе вместо запроса каждые 30 секунд. Момент перевода длинных команд в фон не меняется.",
+  "settings.autoResume.compactHoldBeforeResetEnabled": "Не сжимать контекст перед сбросом квоты",
+  "settings.autoResume.compactHoldBeforeResetEnabledDescription":
+    "Если запущена ровно одна задача и сброс квоты близко, автосжатие откладывается до сброса, чтобы не тратить квоту, которая вот-вот восстановится.",
+  "settings.autoResume.compactHoldBeforeResetMinutes": "За сколько до сброса начинать откладывать",
+  "settings.autoResume.compactHoldBeforeResetMinutesDescription":
+    "Автосжатие откладывается, когда до сброса квоты осталось меньше этого времени, и возобновляется после сброса.",
+  "settings.autoResume.autoClaimOffersEnabled":
+    "Автоматически получать предложения с ограниченным сроком",
+  "settings.autoResume.autoClaimOffersEnabledDescription":
+    "Автоматически получать предложения тарифов с ограниченным сроком, например ежедневные или разовые бонусы моделей.",
+  "settings.autoResume.startPlanAutoSwitchEnabled": "Автоматически использовать квоту Start Plan",
+  "settings.autoResume.startPlanAutoSwitchEnabledDescription":
+    "Использовать Start Plan, когда на выбранную модель есть квота, а после исчерпания возвращаться к платному тарифу.",
+  "settings.autoResume.minutesValue": "{minutes} мин",
   "settings.dataBaseDir": "Путь хранения данных",
   "settings.dataBaseDirDescription":
     "Корневая папка данных приложения (по умолчанию домашняя папка пользователя). Существующие данные будут скопированы в новое место. Суффикс .zcode/v2 изменить нельзя.",
@@ -6286,6 +6304,8 @@ const ruRU: Record<string, string> = {
   "chat.reasoning.durationSeconds": "{seconds} с",
   "chat.contextUsage": "Использование контекста: {used} из {total}",
   "chat.contextUsage.title": "Контекстные окна",
+  "chat.contextUsage.autoCompactStepDown": "Сжать раньше",
+  "chat.contextUsage.autoCompactStepUp": "Сжать позже",
   "chat.contextUsageDescription":
     "Текст промпта, вызовы инструментов и ответы используют одно контекстное окно.",
   "chat.contextUsage.cacheHitRate": "Средняя доля попаданий в кэш",

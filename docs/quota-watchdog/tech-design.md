@@ -459,3 +459,55 @@ interface QuotaResumeDispatchPort {
 的命令会被守卫拒绝）；用户手动输入都经过 `zcodeTaskService.sendPrompt`（桌面 composer、手机 / 远端、
 Bot 直接走 `sendConversationCommandV4`）；被接纳的命令一定开了新一轮（`editUserQuery` 可以
 `accepted` 且 `disposition = "blocked"`，不算接管）。
+
+## 16. v3.2 实施修订（2026-12-01）
+
+对应 spec §12。数据模型、schema、状态机均不变；全部是 Host 侧编排与纯函数。
+
+**额度报告滞后（根因）**。实机两晚的宿主日志：重置前后看门狗每 10 分钟一条
+`[quota-watchdog-gate] {…, nextResetTime, autoClaim, claimEligible, hasCard}`，重置时刻是准的，
+但重置一过报告继续说"耗尽"（不再带这个时刻，或改带下一个窗口的）。v3 的派发门把报告当事实：
+`exhausted → defer(resolveExhaustedRecheckAt(nextResetTime))`，于是每 10 分钟复核、干等。修法是
+给"报告"加一个可信度判据，不可信时改用真实请求：
+
+| 位置 | 内容 |
+| --- | --- |
+| `quotaWatchdogDomain.ts` | `isQuotaSnapshotSuspect` / `hasQuotaResetPassed` / `mergePromisedResetTime`（承诺过的重置，只取更早者）/ `classifyQuotaProbeError`（业务码或用量文案 = quota，其余 = other）/ `shouldSaveCardForReset`（[−10min, +3min]）/ 常量 `QUOTA_STALE_SNAPSHOT_AFTER_MS` 5h15m、`QUOTA_PROBE_DISTRUST_MS` 60min、`QUOTA_PROBE_INCONCLUSIVE_LIMIT` 4 |
+| `quotaResumeTracker.ts` | 每任务簿记新增 `quotaWaitingSince`、`quotaPromisedResetAt`、`quotaProbeFails`、`quotaProbedAt`、`quotaProbeOtherStreak`、`quotaProbing`、`quotaProbeAdmitted`、`quotaProbeDistrustUntil`；`QuotaResumeDispatchPort.probeQuota?`（可选）；探测放行的派发快速失败时不计 attempt 并设不信任窗口 |
+| `quotaResumeGate.ts` | quota 分支：合并承诺 → 判可疑 → `probeIfReportSuspect` → available 即放行；否则按 `mayClaimCard` + 省卡窗口 + 探测结论决定是否核销；`nextEligibleAt = min(常规复核, 阶梯下次探测, 承诺重置 + 裕量)`；日志带 `promisedResetAt / suspect / probe / probeFails` |
+| `quotaWatchdogService.ts` | `promisedResetAt`（本轮耗尽期间承诺过的最早重置）；`runAutoClaim` 的 claiming 分支遵守省卡窗口，承诺的重置已过且有 quota 意图在等时把核销交给派发门 |
+| `node.ts` | `probeQuota` port：`readSession(…, runtimePolicy: "existing-only")` 取会话当前模型 → `zcodeAgentService.testModelConnectivity({ selection, signal: AbortSignal.timeout(75s) })`；失败按 `classifyQuotaProbeError` 归类 |
+
+探测不进对话历史（`testModelConnectivity` 不带 history），失败不消耗额度。阶梯沿用
+`RESUME_QUOTA_PROBE_BACKOFF_MS`。
+
+**限时权益自动领取**。新模块 `usage-stats/offerAutoClaim.ts`（纯决策 `decideOfferClaims` /
+`resolveOfferClaimRetry` / `normalizeOfferClaimState` + 执行器 `createOfferAutoClaim`），挂在
+`QuotaWatchdogService` 的真实 `setTimeout` 上（fake-timer 友好：启动 15s 后首查，之后
+`offers.nextCheckDelayMs()`）。端口 `offers: { listPlans, claimPlan }` 由 `node.ts` 接
+`codingPlanSubscriptionService.getManualClaimPlanPreviews()` / `claimManualPlan()`，领取成功后
+`providerRuntime.providerSettings.refresh("marketing-plan-claim")`。checkpoint 键 `offer-claims`。
+
+**重置前压缩保持**。新模块 `session/compactHoldPolicy.ts`：`resolveCompactHold`（纯函数）、
+`countRunningTasks`（子代理并入父任务）、`createCompactHoldCoordinator`（轮询 60s 兜底，已知重置
+时刻按时刻排程；观测 10 分钟内复用，失败下一个轮询重试）。`node.ts` 装配：
+`readSettings`（分钟夹到 1–120）+ `zcodeTaskIndexSyncer.runningTaskCount()` + 重置时刻
+（看门狗 `getRecentQuotaUsage(10min)`，否则现取一次快照）；`onChange → autoCompactPolicySync.syncLiveSessions()`。
+`autoCompactPolicySync.resolveAutoCompactPolicy(settings, hold)` 与 session runtime preferences 在
+保持期内都按 100（统一算法）下发。
+
+**命令心跳**。`AgentRuntimeConfig.commandHeartbeatMs`（contracts 常量 1–120 分钟、默认 15）经
+session runtime preferences（`zcodeSessionRuntimePreferencesResultSchema.commandHeartbeatMs`）→
+bootstrap `server-operations.ts` → `registerBuiltInTools` → `createTaskOutputToolEntry({ commandHeartbeatMs })`：
+TaskOutput 在任务仍在跑且未显式传 timeout 时阻塞一个心跳，到点返回 `<heartbeat>` 块；Bash 描述与
+subagent / embedded-search 分支里引用 TaskOutput 的文案同步更新。
+
+**Start Plan 自动切换**。UI 侧 `lib/startPlanRecommendation.ts` 的 `resolveStartPlanAutoSelection`
+（纯函数：付费 → Start Plan 有额度即改用；Start Plan 用尽 → 回落同家族付费套餐同一模型；额度快照
+超过一分钟时效线视为未知、不介入），`hooks/useStartPlanRecommendation.ts` 在自动开关打开时不弹
+确认框。
+
+**已证伪假设（v3.2）**：额度报告的"耗尽"标志在重置后会及时翻转（不会，两晚分别滞后 12 小时与
+41 分钟）；应用需要在前台才会续跑（不需要，宿主整夜在跑，卡的是报告）；"下一次探测"可以只看报告
+当前的重置时刻（不行，报告会改口或不再带它——所以要有承诺过的重置）；一次"额度仍不可用"的探测
+就足以验证报告改口后的新重置（不采用：整轮耗尽期间都保持探测，成本只是每 30 分钟一次最小请求）。

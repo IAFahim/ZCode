@@ -1,10 +1,14 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ZodError } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_COMMAND_HEARTBEAT_MS,
   HookEventName,
   SessionEventType,
+  TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+  TASK_OUTPUT_MAX_TIMEOUT_MS,
   TASK_OUTPUT_PROVIDER_DESCRIPTION,
   TASK_OUTPUT_TOOL_NAME,
   createRootTraceContext,
@@ -24,11 +28,13 @@ import { createToolExecutor } from "../src/tool/executor.js";
 import { claimRuntimeBackgroundTaskNotification } from "../src/tool/executor/background-task-registry.js";
 import { BackgroundTaskTracker } from "../src/tool/executor/background-tasks.js";
 import {
+  createTaskOutputToolEntry,
   formatTaskOutputModelContent,
   resolveTaskOutputLength,
   taskOutputToolEntry,
   truncateTaskOutput,
 } from "../src/tool/handlers/task-output.js";
+import { registerBuiltInTools } from "../src/tool/handlers/index.js";
 import { createToolRegistry } from "../src/tool/registry.js";
 import type { ToolExecutionContext } from "../src/tool/types.js";
 
@@ -624,8 +630,9 @@ describe("TaskOutput tool", () => {
       });
       const modelContent = formatTaskOutputModelContent(output);
       expect(modelContent).toContain(`[Truncated. Full output: ${outputFile}]`);
-      expect(modelContent).toMatch(/P\n<\/output>$/u);
-      expect(modelContent).not.toMatch(/z\n<\/output>$/u);
+      // 输出块仍以截断窗的末尾结束（不是文件里更后面的 z）；任务还在运行，所以后面跟着心跳块。
+      expect(modelContent).toMatch(/P\n<\/output>\n\n<heartbeat>\n/u);
+      expect(modelContent).not.toMatch(/z\n<\/output>/u);
     } finally {
       await rm(outputRoot, { recursive: true, force: true });
     }
@@ -1361,6 +1368,299 @@ describe("TaskOutput tool", () => {
       status: "completed",
       exitCode: 0,
     });
+  });
+});
+
+// 命令心跳：任务仍在运行且调用方省略 `timeout` 时，TaskOutput 等满一个心跳间隔才返回，
+// 取代原来的 30 秒（长命令期间每小时约 120 次付费请求）。显式 `timeout` 永远按显式值。
+describe("TaskOutput command heartbeat", () => {
+  const NOW = new Date("2026-11-30T12:00:00.000Z");
+  const HEARTBEAT_GUIDANCE =
+    "The task is still running. Waiting again with TaskOutput (block=true, no short timeout) costs one request per heartbeat interval; do not poll quickly. If there is other useful work that does not depend on this task, do it now and come back.";
+  // 默认前台超时是 2 分钟：命令跑满它才转后台，所以条目的 startedAt 比命令真正启动晚这么久。
+  const FOREGROUND_TIMEOUT_MS = 120_000;
+
+  /** executor 的后台追踪在命令转后台时登记的条目形态（background-task-registry.ts）。 */
+  function autoBackgroundedBashTask(
+    status: "running" | "pending" = "running",
+  ): RuntimeTaskSnapshot {
+    return runtimeTask({
+      agentId: "bash_1",
+      agentType: "local_bash",
+      taskId: "bash_1",
+      taskType: "local_bash",
+      type: "local_bash",
+      status,
+      startedAt: new Date(NOW.getTime() - FOREGROUND_TIMEOUT_MS),
+    });
+  }
+
+  /** 推进 fake timers，返回 promise 是否已落定：断言的是「等多久」，不是落定后的值。 */
+  async function advance(promise: Promise<unknown>, ms: number): Promise<"pending" | "settled"> {
+    let state: "pending" | "settled" = "pending";
+    void promise.then(
+      () => {
+        state = "settled";
+      },
+      () => {
+        state = "settled";
+      },
+    );
+    await vi.advanceTimersByTimeAsync(ms);
+    return state;
+  }
+
+  function heartbeatBlock(elapsedMs: number, elapsedText: string, intervalMs: number): string {
+    return [
+      "<heartbeat>",
+      "<still_running>true</still_running>",
+      `<elapsed_ms>${elapsedMs}</elapsed_ms>`,
+      `<elapsed>${elapsedText}</elapsed>`,
+      `<interval_ms>${intervalMs}</interval_ms>`,
+      HEARTBEAT_GUIDANCE,
+      "</heartbeat>",
+    ].join("\n");
+  }
+
+  it.each(["running", "pending"] as const)(
+    "waits one heartbeat interval, not 30 s, when timeout is omitted and the task is %s",
+    async (status) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      const registry = registryWithTask(autoBackgroundedBashTask(status));
+
+      const promise = taskOutputToolEntry.handler(
+        { task_id: "bash_1", block: true },
+        toolContext(registry),
+      );
+
+      // 旧的 30 秒默认不再让调用返回；一个心跳（15 分钟）到了才返回。
+      expect(await advance(promise, TASK_OUTPUT_DEFAULT_TIMEOUT_MS)).toBe("pending");
+      expect(
+        await advance(promise, DEFAULT_COMMAND_HEARTBEAT_MS - TASK_OUTPUT_DEFAULT_TIMEOUT_MS),
+      ).toBe("settled");
+
+      const output = (await promise) as any;
+      // 已运行时长 = 前台的 2 分钟 + 这一次等待的 15 分钟。
+      const elapsedMs = FOREGROUND_TIMEOUT_MS + DEFAULT_COMMAND_HEARTBEAT_MS;
+      expect(output).toMatchObject({
+        retrieval_status: "timeout",
+        task: { task_id: "bash_1", status },
+        heartbeat: { elapsed_ms: elapsedMs, interval_ms: DEFAULT_COMMAND_HEARTBEAT_MS },
+      });
+      // 原有块原样在前，心跳块追加在最后。
+      expect(formatTaskOutputModelContent(output)).toBe(
+        [
+          "<retrieval_status>timeout</retrieval_status>",
+          "<task_id>bash_1</task_id>",
+          "<task_type>local_bash</task_type>",
+          `<status>${status}</status>`,
+          heartbeatBlock(elapsedMs, "17m 00s", DEFAULT_COMMAND_HEARTBEAT_MS),
+        ].join("\n\n"),
+      );
+    },
+  );
+
+  it.each([1_000, TASK_OUTPUT_DEFAULT_TIMEOUT_MS])(
+    "honours an explicit timeout of %i ms instead of the heartbeat",
+    async (timeout) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      const registry = registryWithTask(autoBackgroundedBashTask());
+
+      // 显式 30000 与省略不同：30 秒就返回。
+      const promise = taskOutputToolEntry.handler(
+        { task_id: "bash_1", block: true, timeout },
+        toolContext(registry),
+      );
+      expect(await advance(promise, timeout - 100)).toBe("pending");
+      expect(await advance(promise, 100)).toBe("settled");
+
+      // 用短 timeout 轮询也拿到心跳块：正是在这种时候要告诉模型别这么做，以及省略 timeout 会等多久。
+      const output = (await promise) as any;
+      expect(output.heartbeat).toEqual({
+        elapsed_ms: FOREGROUND_TIMEOUT_MS + timeout,
+        interval_ms: DEFAULT_COMMAND_HEARTBEAT_MS,
+      });
+      expect(formatTaskOutputModelContent(output)).toContain(HEARTBEAT_GUIDANCE);
+    },
+  );
+
+  it("keeps an explicit timeout of 0 non-waiting and still reports the heartbeat interval", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const registry = registryWithTask(autoBackgroundedBashTask());
+
+    const output = (await taskOutputToolEntry.handler(
+      { task_id: "bash_1", block: true, timeout: 0 },
+      toolContext(registry),
+    )) as any;
+
+    expect(output).toMatchObject({
+      retrieval_status: "timeout",
+      heartbeat: { elapsed_ms: FOREGROUND_TIMEOUT_MS, interval_ms: DEFAULT_COMMAND_HEARTBEAT_MS },
+    });
+    expect(formatTaskOutputModelContent(output)).toContain("<elapsed>2m 00s</elapsed>");
+  });
+
+  it("uses the heartbeat configured on the entry and names it in the description", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const registry = registryWithTask(autoBackgroundedBashTask());
+    const entry = createTaskOutputToolEntry({ commandHeartbeatMs: 60_000 });
+    expect(entry.metadata.description).toContain("command-heartbeat interval (currently 1 min)");
+
+    const promise = entry.handler({ task_id: "bash_1", block: true }, toolContext(registry));
+    expect(await advance(promise, TASK_OUTPUT_DEFAULT_TIMEOUT_MS)).toBe("pending");
+    expect(await advance(promise, 60_000 - TASK_OUTPUT_DEFAULT_TIMEOUT_MS)).toBe("settled");
+
+    const output = (await promise) as any;
+    expect(output.heartbeat).toEqual({
+      elapsed_ms: FOREGROUND_TIMEOUT_MS + 60_000,
+      interval_ms: 60_000,
+    });
+  });
+
+  it("falls back to the default heartbeat and the canonical description for an invalid value", () => {
+    const entry = createTaskOutputToolEntry({ commandHeartbeatMs: 1_000 });
+    expect(entry.metadata.description).toBe(TASK_OUTPUT_PROVIDER_DESCRIPTION);
+    expect(taskOutputToolEntry.metadata.description).toBe(TASK_OUTPUT_PROVIDER_DESCRIPTION);
+  });
+
+  it("returns success without a heartbeat when the task finishes during the heartbeat wait", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const registry = registryWithTask(autoBackgroundedBashTask());
+
+    const promise = taskOutputToolEntry.handler(
+      { task_id: "bash_1", block: true },
+      toolContext(registry),
+    );
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    registry.update("bash_1", (task) => ({ ...task, status: "completed", exitCode: 0 }));
+    await vi.advanceTimersByTimeAsync(100);
+
+    const output = (await promise) as any;
+    expect(output).toMatchObject({
+      retrieval_status: "success",
+      task: { status: "completed", exitCode: 0 },
+    });
+    expect(output.heartbeat).toBeUndefined();
+    expect(registry.get("bash_1")?.notified).toBe(true);
+    expect(formatTaskOutputModelContent(output)).not.toContain("<heartbeat>");
+  });
+
+  it("keeps the old default path without a heartbeat once the task is no longer running", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const completed = registryWithTask(
+      runtimeTask({ status: "completed", output: completedAgentOutput("finished") }),
+    );
+
+    const output = (await taskOutputToolEntry.handler(
+      { task_id: "agent_1", block: true },
+      toolContext(completed),
+    )) as any;
+
+    expect(output).toMatchObject({ retrieval_status: "success", task: { status: "completed" } });
+    expect(output.heartbeat).toBeUndefined();
+
+    // block=false 的 not_ready 同样不带心跳：它没有等过，也就没有「还在跑」要提醒。
+    const running = registryWithTask(autoBackgroundedBashTask());
+    const notReady = (await taskOutputToolEntry.handler(
+      { task_id: "bash_1", block: false },
+      toolContext(running),
+    )) as any;
+    expect(notReady.retrieval_status).toBe("not_ready");
+    expect(notReady.heartbeat).toBeUndefined();
+    expect(formatTaskOutputModelContent(notReady)).not.toContain("<heartbeat>");
+  });
+
+  it("measures elapsed time from the start of this wait when the task has no valid startedAt", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const task = autoBackgroundedBashTask();
+    delete (task as { startedAt?: Date }).startedAt;
+    const registry = registryWithTask(task);
+
+    const promise = taskOutputToolEntry.handler(
+      { task_id: "bash_1", block: true, timeout: 5_000 },
+      toolContext(registry),
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    const output = (await promise) as any;
+    expect(output.heartbeat).toEqual({
+      elapsed_ms: 5_000,
+      interval_ms: DEFAULT_COMMAND_HEARTBEAT_MS,
+    });
+    expect(formatTaskOutputModelContent(output)).toContain("<elapsed>5s</elapsed>");
+  });
+
+  it("accepts an explicit timeout up to 60 minutes and rejects anything above it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const registry = registryWithTask(runtimeTask({ status: "completed" }));
+
+    // 600_001 是旧上限之外的第一毫秒。
+    for (const timeout of [600_001, 900_000, TASK_OUTPUT_MAX_TIMEOUT_MS]) {
+      await expect(
+        taskOutputToolEntry.handler(
+          { task_id: "agent_1", block: true, timeout },
+          toolContext(registry),
+        ),
+      ).resolves.toMatchObject({ retrieval_status: "success" });
+    }
+    await expect(
+      taskOutputToolEntry.handler(
+        { task_id: "agent_1", block: true, timeout: TASK_OUTPUT_MAX_TIMEOUT_MS + 1 },
+        toolContext(registry),
+      ),
+    ).rejects.toThrow(ZodError);
+    expect(TASK_OUTPUT_MAX_TIMEOUT_MS).toBe(3_600_000);
+  });
+
+  // executor 先用 runtimeInputSchema 解析入参再把解析结果交给 handler；schema 一旦给 timeout 写
+  // default，「省略」在 handler 里就成了显式 30000。这条用例走完整 executor，证明省略仍然省略，
+  // 且带 heartbeat 的输出能通过 strict 的 outputSchema 校验。
+  it("keeps an omitted timeout omitted through the executor", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const sessionId = createSessionId("task-output-heartbeat");
+    const turnId = createTurnId("task-output-heartbeat");
+    const traceContext = createRootTraceContext({ sessionId, turnId });
+    const runtimeTaskRegistry = registryWithTask(autoBackgroundedBashTask());
+    const registry = createToolRegistry();
+    registerBuiltInTools(registry, { commandHeartbeatMs: 60_000 });
+    const executor = createToolExecutor({
+      emitEvent: async () => undefined,
+      permissionService: new PermissionService(defaultPermissionConfig),
+      registry,
+      runtimeTaskRegistry,
+      sessionId,
+      turnId,
+      traceContext,
+    });
+
+    const resultPromise = executor.execute(
+      {
+        id: createToolCallId("task-output-heartbeat"),
+        input: { task_id: "bash_1", block: true },
+        name: TASK_OUTPUT_TOOL_NAME,
+      },
+      { traceContext },
+    );
+    expect(await advance(resultPromise, TASK_OUTPUT_DEFAULT_TIMEOUT_MS)).toBe("pending");
+    expect(await advance(resultPromise, 60_000 - TASK_OUTPUT_DEFAULT_TIMEOUT_MS)).toBe("settled");
+
+    const result = (await resultPromise) as any;
+    expect(result.success).toBe(true);
+    expect(result.error).toBeUndefined();
+    expect(result.output).toMatchObject({
+      retrieval_status: "timeout",
+      heartbeat: { elapsed_ms: FOREGROUND_TIMEOUT_MS + 60_000, interval_ms: 60_000 },
+    });
+    expect(String(result.modelContent)).toContain(heartbeatBlock(180_000, "3m 00s", 60_000));
   });
 });
 

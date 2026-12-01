@@ -31,6 +31,7 @@ export function refreshBranchAwareBuiltInTools(runtime: AgentRuntimeInternal): v
 
   registerBuiltInTools(runtime.registry, {
     bashTimeoutPolicy: runtime.config.bashTimeoutPolicy,
+    commandHeartbeatMs: runtime.config.commandHeartbeatMs,
     includeSkill: Boolean(runtime.skillPort),
     includeAgent: Boolean(runtime.subagentPort),
     embeddedSearchEnabled,

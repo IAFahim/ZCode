@@ -18,6 +18,15 @@ const SYNC_SUBAGENT_NOTIFICATION =
 const BACKGROUND_CWD_UNCHANGED =
   "directory changes made by the backgrounded command do not apply to subsequent commands.";
 const READ_TOOL_NAME = "Read";
+// 超时转后台时追加在原有句子之后。模型原本只看到「moved to the background」和一句完成通知，
+// 不知道命令没有被杀、结束本轮也会被通知，于是常用短 timeout 轮询 TaskOutput，每次轮询都是一次
+// 付费请求。「结束本轮也会通知」只对主会话和后台子代理成立：同步子代理结束时会封存通知，
+// 最终回复之后不会再有通知（同上面的 SYNC_SUBAGENT_NOTIFICATION），那一句不能给它。
+const AUTO_BACKGROUND_STILL_RUNNING = "It is still running in the background";
+const AUTO_BACKGROUND_NOTIFIED_AFTER_TURN_ENDS =
+  "you will be notified when it exits even if you end your turn";
+const AUTO_BACKGROUND_WAIT_HINT =
+  "To wait for it, use TaskOutput with block=true and no short timeout (do not poll).";
 
 export function formatBashModelContent(output: unknown): ModelMessageContent {
   const parsed = BashOutputSchema.safeParse(output);
@@ -159,7 +168,10 @@ function formatBackgroundStartForModel(result: BashOutput): string {
     : "You will be notified when it completes.";
   if (result.timedOutAfterMs !== undefined) {
     const timeoutSeconds = Math.max(1, Math.round(result.timedOutAfterMs / 1000));
-    return `Command did not complete within its ${timeoutSeconds}s timeout and was moved to the background (ID: ${result.backgroundTaskId}).${outputText} ${notification}${readHint}`;
+    const stillRunning = result.backgroundInSyncSubagent
+      ? `${AUTO_BACKGROUND_STILL_RUNNING}.`
+      : `${AUTO_BACKGROUND_STILL_RUNNING}; ${AUTO_BACKGROUND_NOTIFIED_AFTER_TURN_ENDS}.`;
+    return `Command did not complete within its ${timeoutSeconds}s timeout and was moved to the background (ID: ${result.backgroundTaskId}).${outputText} ${notification}${readHint} ${stillRunning} ${AUTO_BACKGROUND_WAIT_HINT}`;
   }
   return `Command running in background with ID: ${result.backgroundTaskId}.${outputText} ${notification}${readHint}`;
 }

@@ -136,6 +136,13 @@ export interface AgentRuntimeConfig {
   deliveryKind?: "desktop-continuous" | "web-remote-replayable";
   remoteSessionId?: string;
   bashTimeoutPolicy?: BashTimeoutPolicy;
+  /**
+   * 命令心跳（毫秒）：长命令或后台任务仍在运行时，TaskOutput 省略 `timeout` 的等待间隔，
+   * 让等待期间的模型请求从「每 30 秒一次」降到「每个心跳一次」。取值 1–120 分钟；缺席或非法时
+   * 按 900_000（15 分钟）。经 registerBuiltInTools 的两个注册入口传到 TaskOutput 条目，
+   * 子代理 runtime 继承父配置（见 resolveCommandHeartbeatMs）。
+   */
+  commandHeartbeatMs?: number;
   presentationSurface?: PresentationSurface;
   /** Execution Host's output root, independent of the working repository. */
   genUiOutputRoot?: string;

@@ -3779,6 +3779,10 @@ async function resolveSessionStartupPreferences(
     agentAlwaysBackgroundEnabled: runtimePreferences.agentAlwaysBackgroundEnabled,
     autoCompactEnabled: runtimePreferences.autoCompactEnabled !== false,
     autoCompactThresholdPercent: runtimePreferences.autoCompactThresholdPercent ?? 100,
+    // 命令心跳：旧 Host 不带该字段 → 不设置，运行侧用缺省间隔。
+    ...(runtimePreferences.commandHeartbeatMs !== undefined
+      ? { commandHeartbeatMs: runtimePreferences.commandHeartbeatMs }
+      : {}),
     resolveInitialBashShellSelection: async () => {
       const executionPreferences = await requestSessionRuntimePreferences(
         context,

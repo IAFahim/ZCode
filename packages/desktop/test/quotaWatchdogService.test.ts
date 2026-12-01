@@ -6,6 +6,11 @@ import {
   isOutcomeForInput,
   QuotaWatchdogService,
   ResumeIntentRepo,
+  CARD_SAVE_AFTER_RESET_MS,
+  OFFER_CHECK_INTERVAL_MS,
+  OFFER_INITIAL_DELAY_MS,
+  QUOTA_PROBE_DISTRUST_MS,
+  QUOTA_STALE_SNAPSHOT_AFTER_MS,
   RESUME_ACTIVE_DEFER_MS,
   RESUME_AFTER_CLAIM_DELAY_MS,
   RESUME_CLAIM_COOLDOWN_MS,
@@ -18,6 +23,7 @@ import {
 } from "@zcode/services/node";
 import {
   RESUME_CONTEXT_COMPACT_DELAY_MS,
+  RESUME_QUOTA_WAKE_MARGIN_MS,
   type CodingPlanResetScopeRequest,
   type CodingPlanResetStatusSnapshot,
   type CodingPlanResetType,
@@ -160,7 +166,10 @@ function createDispatch() {
   const state = {
     failSend: false,
     compactAck: "accepted" as "accepted" | "alreadyRunning" | "rejected",
+    /** 静默额度探测的结果：ok = 额度其实已恢复；quota = 仍不可用；other = 没得到结论（网络等）。 */
+    probe: "ok" as "ok" | "quota" | "other",
   };
+  const probes: Array<{ taskId: string }> = [];
   const port: QuotaResumeDispatchPort = {
     getTaskActivity: ({ taskId }) => activity.get(taskId) ?? "idle",
     isCompactWorkActive: (sessionId) => compactWork.has(sessionId),
@@ -187,8 +196,15 @@ function createDispatch() {
       waits.push({ taskId: input.taskId, inputId: input.expectedInputId, resolve, dispose });
       return { result, dispose };
     },
+    probeQuota: async (target) => {
+      probes.push({ taskId: target.taskId });
+      if (state.probe === "ok") return { ok: true };
+      return state.probe === "quota"
+        ? { ok: false, kind: "quota", detail: "[1308][Usage limit reached for 5 hour]" }
+        : { ok: false, kind: "other", detail: "fetch failed: ECONNRESET" };
+    },
   };
-  return { port, activity, compactWork, sent, compacts, waits, state };
+  return { port, activity, compactWork, sent, compacts, waits, probes, state };
 }
 
 /** 让游离的 promise 链（结局结算 / 排程）跑完。 */
@@ -934,5 +950,391 @@ describe("QuotaWatchdogService（v3 自动续跑）", () => {
     await h.service.wake();
     await h.failLatestTurn("t36", { providerErrorCode: "1305", message: "rate limited" });
     expect(await active(h, "t36")).toMatchObject({ status: "pending", attempt: 1 });
+  });
+
+  // ---- 实机回归（2026-11-30 / 12-01）：额度报告滞后 ----
+  // 两次都是：失败 → 报告显示耗尽并带正确的重置时刻 → 重置一过，报告不再带这个时刻（或改带下一个）
+  // 却继续显示耗尽 → 看门狗每 10 分钟复核、干等（一夜 / 41 分钟）。报告不是事实，真实请求才是。
+
+  /** 失败后走到第一次派发门裁定：报告耗尽、重置在 resetAt。 */
+  async function failExhausted(h: Harness, taskId: string, resetAt: number | null) {
+    h.usage.state.usedPercent = 100;
+    h.usage.state.nextResetTime = resetAt;
+    await h.fail(taskId, {
+      providerErrorCode: "1308",
+      message: "usage limit reached for 5 hour. Your limit will reset at ...",
+    });
+    h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
+    await h.service.wake();
+  }
+
+  /**
+   * 按意图自己的 nextEligibleAt 一步一步复核（与线上节奏一致），走到 target；意图已派发则立即返回。
+   */
+  async function recheckUntil(h: Harness, taskId: string, target: number): Promise<void> {
+    for (let guard = 0; guard < 4_000; guard++) {
+      const intent = await active(h, taskId);
+      if (intent?.status === "dispatched") return;
+      const next = intent?.nextEligibleAt;
+      if (h.now() >= target && (next === undefined || next === null || next > h.now())) return;
+      const step =
+        next !== undefined && next !== null && next > h.now()
+          ? next - h.now()
+          : RESUME_QUOTA_MAX_RECHECK_MS;
+      h.advance(Math.max(1_000, Math.min(step, Math.max(1_000, target - h.now()))));
+      await h.service.wake();
+    }
+    throw new Error("recheckUntil did not converge");
+  }
+
+  /** 重置过后派发门的第一次裁定落在这里（重置 + 裕量；第二次探测最早在再过 1 分钟）。 */
+  const afterReset = (resetAt: number) => resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 30_000;
+
+  it("报告承诺的重置已过、报告不再带重置时刻却仍显示耗尽：静默探测通过 → 立即续跑", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 4 * 60 * 60_000;
+    await failExhausted(h, "s1", resetAt);
+    // 重置前：报告可信，不探测、不派发。
+    await recheckUntil(h, "s1", resetAt - 60_000);
+    expect(h.dispatch.probes).toHaveLength(0);
+    expect(h.dispatch.sent).toHaveLength(0);
+
+    // 重置已过 61 秒；报告滞后：不再带重置时刻，仍显示耗尽。
+    h.usage.state.nextResetTime = null;
+    await recheckUntil(h, "s1", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 1_000);
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.dispatch.probes[0]!.taskId).toBe("s1");
+    expect(h.dispatch.sent).toHaveLength(1);
+    expect(await active(h, "s1")).toMatchObject({ status: "dispatched" });
+    await h.completeLatestTurn("s1");
+    expect(await active(h, "s1")).toBeNull();
+  });
+
+  it("重置过后报告改带下一个窗口的重置时刻：仍凭承诺过的重置探测并续跑", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 2 * 60 * 60_000;
+    await failExhausted(h, "s2", resetAt);
+    // 报告改口：重置时刻跳到 5 小时后的下一个窗口，仍显示耗尽。
+    h.usage.state.nextResetTime = resetAt + 5 * 60 * 60_000;
+    await recheckUntil(h, "s2", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 1_000);
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  it("探测仍以额度类失败：不派发，按 1→5→15→30 分钟阶梯再探，不消耗 attempt", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 60 * 60_000;
+    await failExhausted(h, "s3", resetAt);
+    h.dispatch.state.probe = "quota";
+    await recheckUntil(h, "s3", afterReset(resetAt));
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(0);
+    // 复核按探测节奏：下一次探测在 1 分钟后。
+    const intent = await active(h, "s3");
+    expect(intent).toMatchObject({ status: "pending", attempt: 0 });
+    expect(intent!.nextEligibleAt).toBeGreaterThan(h.now());
+    expect(intent!.nextEligibleAt).toBeLessThanOrEqual(h.now() + 60_000);
+
+    h.advance(60_000);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(2);
+    expect((await active(h, "s3"))!.nextEligibleAt).toBe(h.now() + 5 * 60_000);
+    h.advance(5 * 60_000);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(3);
+    // 阶梯到 15 分钟，但复核间隔封顶 10 分钟：中间到期只读报告、不探测。
+    expect((await active(h, "s3"))!.nextEligibleAt).toBe(h.now() + RESUME_QUOTA_MAX_RECHECK_MS);
+    h.advance(RESUME_QUOTA_MAX_RECHECK_MS);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(3);
+    expect((await active(h, "s3"))!.nextEligibleAt).toBe(h.now() + 5 * 60_000);
+    h.advance(5 * 60_000);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(4);
+    expect((await active(h, "s3"))!.nextEligibleAt).toBe(h.now() + RESUME_QUOTA_MAX_RECHECK_MS);
+    expect(h.dispatch.sent).toHaveLength(0);
+    h.advance(RESUME_QUOTA_MAX_RECHECK_MS);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(4);
+    // 阶梯到 30 分钟：再过 10 分钟到期仍只读报告。
+    expect((await active(h, "s3"))!.nextEligibleAt).toBe(h.now() + RESUME_QUOTA_MAX_RECHECK_MS);
+    h.advance(RESUME_QUOTA_MAX_RECHECK_MS);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(4);
+
+    // 额度真正恢复：30 分钟一到再探通过 → 续跑。
+    h.dispatch.state.probe = "ok";
+    h.advance(10 * 60_000);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(5);
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  it("探测放行后真实 turn 仍以额度类快速失败：不计入续跑上限，60 分钟内不再凭探测放行", async () => {
+    const h = await createHarness({ settings: { autoResumeMaxConsecutive: 2 } });
+    const resetAt = T0 + 60 * 60_000;
+    await failExhausted(h, "s4", resetAt);
+    await recheckUntil(h, "s4", afterReset(resetAt));
+    expect(h.dispatch.sent).toHaveLength(1);
+    await h.failLatestTurn("s4", { providerErrorCode: "1308", message: "usage limit" });
+    expect(await active(h, "s4")).toMatchObject({ status: "pending", attempt: 0 });
+
+    // 不信任窗口内：报告仍耗尽，不探测、不派发，退回只看报告的复核。
+    for (let round = 0; round < 5; round += 1) {
+      h.advance(RESUME_QUOTA_MAX_RECHECK_MS);
+      await h.service.wake();
+    }
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(1);
+
+    // 窗口过后（60 分钟）：再探 → 通过 → 续跑；即使连续 3 次（> autoResumeMaxConsecutive）也不收口。
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      await recheckUntil(
+        h,
+        "s4",
+        resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 1_000 + (cycle + 1) * QUOTA_PROBE_DISTRUST_MS,
+      );
+      expect(h.dispatch.sent).toHaveLength(2 + cycle);
+      await h.failLatestTurn("s4", { providerErrorCode: "1308", message: "usage limit" });
+      expect(await active(h, "s4")).toMatchObject({ status: "pending", attempt: 0 });
+    }
+  });
+
+  it("报告从未给过重置时刻：等得比任何 5 小时窗口都久（5 小时 15 分）后也探测", async () => {
+    const h = await createHarness();
+    await failExhausted(h, "s5", null);
+    const waitingSince = h.now();
+    // 5 小时 15 分之内：不探测。
+    await recheckUntil(h, "s5", waitingSince + QUOTA_STALE_SNAPSHOT_AFTER_MS - 60_000);
+    expect(h.dispatch.probes).toHaveLength(0);
+    await h.advance(RESUME_QUOTA_MAX_RECHECK_MS);
+    await h.service.wake();
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  // ---- 重置临近时的省卡规则 ----
+
+  it("失败时免费重置就在 10 分钟内：不烧 5 小时卡；重置后报告滞后 → 探测通过续跑，卡保留", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    await failExhausted(h, "c1", resetAt);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    // 等到重置 + 裕量再复核（而不是 10 分钟后）。
+    expect((await active(h, "c1"))!.nextEligibleAt).toBe(resetAt + RESUME_QUOTA_WAKE_MARGIN_MS);
+
+    h.usage.state.nextResetTime = null;
+    await recheckUntil(h, "c1", afterReset(resetAt));
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(1);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+  });
+
+  it("重置刚过、探测仍是额度类失败：3 分钟内不烧卡；之后额度确实没回来才核销", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    h.usage.state.fiveHourCards = 2;
+    await failExhausted(h, "c2", resetAt);
+    h.dispatch.state.probe = "quota";
+    h.usage.state.nextResetTime = resetAt;
+    await recheckUntil(h, "c2", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 30_000);
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    expect(h.dispatch.sent).toHaveLength(0);
+    // 探测节奏（1 → 5 分钟）：第二次探测仍在 3 分钟窗口内，卡继续留着。
+    await recheckUntil(h, "c2", resetAt + CARD_SAVE_AFTER_RESET_MS + 30_000);
+    expect(h.dispatch.probes).toHaveLength(2);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    // 看门狗自己也不会凭滞后的报告烧卡：承诺的重置已过就交给派发门先探测。
+    await recheckUntil(h, "c2", resetAt + 6 * 60_000);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    // 第三次探测（重置后 7 分钟）仍失败：额度确实没回来 → 核销，冷却放行后续跑。
+    await recheckUntil(h, "c2", resetAt + 8 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(3);
+    expect(h.usage.state.useCalls).toHaveLength(1);
+    expect(h.usage.state.useCalls[0]!.resetType).toBe("FIVE_HOUR");
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  it("报告改口到下一个窗口、有卡：看门狗仍按承诺过的重置把卡交给派发门，不凭报告核销", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    h.usage.state.fiveHourCards = 2;
+    await failExhausted(h, "c4", resetAt);
+    h.dispatch.state.probe = "quota";
+    h.usage.state.nextResetTime = resetAt + 5 * 60 * 60_000;
+    // 3 分钟省卡窗口过后：报告带的是 5 小时后的重置，看起来"离重置很远"——仍不烧卡。
+    await recheckUntil(h, "c4", resetAt + 6 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(2);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    await recheckUntil(h, "c4", resetAt + 8 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(3);
+    expect(h.usage.state.useCalls).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  it("没有等待额度的意图时，重置过后报告仍耗尽：看门狗照常核销（用户随时回来都能直接干活）", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    h.usage.state.usedPercent = 100;
+    h.usage.state.nextResetTime = resetAt;
+    h.usage.state.fiveHourCards = 2;
+    h.advance(5 * 60_000);
+    await h.service.wake();
+    // 重置在 10 分钟内：留卡。
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    h.advance(CARD_SAVE_AFTER_RESET_MS + 30_000);
+    await h.service.wake();
+    expect(h.usage.state.useCalls).toHaveLength(1);
+    expect(h.usage.state.useCalls[0]!.resetType).toBe("FIVE_HOUR");
+  });
+
+  it("探测没得到结论（网络等）：不烧卡，按阶梯很快再探", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    await failExhausted(h, "c3", resetAt);
+    h.dispatch.state.probe = "other";
+    h.usage.state.nextResetTime = null;
+    await recheckUntil(h, "c3", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 30_000);
+    expect(h.dispatch.probes).toHaveLength(1);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    expect(h.dispatch.sent).toHaveLength(0);
+    // 1 分钟后再探仍没结论：卡还是不烧，按阶梯 5 分钟后再探。
+    await recheckUntil(h, "c3", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 90_000);
+    expect(h.dispatch.probes).toHaveLength(2);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    expect(h.dispatch.sent).toHaveLength(0);
+    const waiting = await active(h, "c3");
+    expect(waiting!.nextEligibleAt).toBeGreaterThan(h.now());
+    expect(waiting!.nextEligibleAt).toBeLessThanOrEqual(h.now() + 5 * 60_000);
+    // 网络恢复、额度其实已恢复：再探通过 → 续跑，卡始终没烧。
+    h.dispatch.state.probe = "ok";
+    h.advance(5 * 60_000);
+    await h.service.wake();
+    expect(h.dispatch.sent).toHaveLength(1);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+  });
+
+  it("探测连续没结论达到上限（4 次）：不再让探测挡路，退回只看报告的规则核销续跑", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    h.usage.state.fiveHourCards = 2;
+    await failExhausted(h, "c5", resetAt);
+    h.dispatch.state.probe = "other";
+    h.usage.state.nextResetTime = null;
+    await recheckUntil(h, "c5", resetAt + 10 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(3);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    expect(h.dispatch.sent).toHaveLength(0);
+    // 中间只读报告的复核（阶梯未到）：仍不烧卡。
+    await recheckUntil(h, "c5", resetAt + 15 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(3);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    // 第 4 次（重置后 22 分钟）仍没结论：探测通道不可靠，按报告办（有卡、不在省卡窗口）→ 核销 → 续跑。
+    await recheckUntil(h, "c5", resetAt + 25 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(4);
+    expect(h.usage.state.useCalls).toHaveLength(1);
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  it("报告改口到下一个窗口、首次探测没结论：改口不算被验证，继续按原承诺探测", async () => {
+    const h = await createHarness();
+    const resetAt = T0 + 5 * 60_000;
+    await failExhausted(h, "s6", resetAt);
+    h.dispatch.state.probe = "other";
+    h.usage.state.nextResetTime = resetAt + 5 * 60 * 60_000;
+    await recheckUntil(h, "s6", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 30_000);
+    expect(h.dispatch.probes).toHaveLength(1);
+    // 1 分钟后按阶梯再探（而不是因为"新重置在 5 小时后"就停探干等）。
+    await recheckUntil(h, "s6", resetAt + RESUME_QUOTA_WAKE_MARGIN_MS + 90_000);
+    expect(h.dispatch.probes).toHaveLength(2);
+    h.dispatch.state.probe = "ok";
+    await recheckUntil(h, "s6", resetAt + 10 * 60_000);
+    expect(h.dispatch.probes).toHaveLength(3);
+    expect(h.dispatch.sent).toHaveLength(1);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+  });
+
+  // ---- 限时权益自动领取 ----
+
+  it("启动 15 秒后自动领取可领的限时权益，之后每 30 分钟看一次；关闭开关后不再领取", async () => {
+    const offerTimers: Array<{ fn: () => void; delayMs: number }> = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      delayMs?: number,
+    ) => {
+      if (delayMs === OFFER_INITIAL_DELAY_MS || delayMs === OFFER_CHECK_INTERVAL_MS) {
+        offerTimers.push({ fn, delayMs: delayMs ?? 0 });
+        return 0;
+      }
+      return realSetTimeout(fn, delayMs);
+    }) as typeof setTimeout);
+    cleanups.push(async () => {
+      setTimeoutSpy.mockRestore();
+    });
+
+    const listPlans = vi.fn(async () => [
+      { planId: "daily-gift", name: "Daily gift", description: "", priority: 1, entitlements: [] },
+    ]);
+    const claimPlan = vi.fn(async () => ({ success: true, code: 0, message: "ok" }));
+    const onOfferClaimed = vi.fn(async () => {});
+    const h = await createHarness({ init: true });
+    // 换掉 harness 里未带 offers 的服务：重新用同一 repo 建一个带 offers 的实例。
+    h.service.dispose();
+    const settings = { ...h.settings, autoClaimOffersEnabled: true };
+    const service = new QuotaWatchdogService({
+      usageStatsService: h.usage.service as never,
+      resumeIntentRepo: h.repo,
+      settingService: { get: async () => settings } as never,
+      dispatch: h.dispatch.port,
+      resolveResetScope: async () =>
+        ({
+          preferredProviderId: "bigmodel",
+          accountAccess: "personal",
+        }) satisfies CodingPlanResetScopeRequest,
+      offers: { listPlans, claimPlan },
+      onOfferClaimed,
+      now: h.now,
+    });
+    cleanups.push(async () => {
+      service.dispose();
+    });
+    await service.init();
+    expect(offerTimers.map((timer) => timer.delayMs)).toEqual([OFFER_INITIAL_DELAY_MS]);
+
+    await offerTimers.shift()!.fn();
+    await flush();
+    await flush();
+    expect(listPlans).toHaveBeenCalledTimes(1);
+    expect(claimPlan).toHaveBeenCalledTimes(1);
+    expect(claimPlan).toHaveBeenCalledWith("daily-gift");
+    expect(onOfferClaimed).toHaveBeenCalledTimes(1);
+    // 下一次检查排在 30 分钟后；同一权益 24 小时内不再重复领取。
+    expect(offerTimers.map((timer) => timer.delayMs)).toEqual([OFFER_CHECK_INTERVAL_MS]);
+    await offerTimers.shift()!.fn();
+    await flush();
+    await flush();
+    expect(claimPlan).toHaveBeenCalledTimes(1);
+
+    // 重启后状态从 checkpoint 恢复：已领过的仍不重复领取。
+    service.dispose();
+    const restarted = new QuotaWatchdogService({
+      usageStatsService: h.usage.service as never,
+      resumeIntentRepo: h.repo,
+      settingService: { get: async () => settings } as never,
+      dispatch: h.dispatch.port,
+      resolveResetScope: async () => null,
+      offers: { listPlans, claimPlan },
+      now: h.now,
+    });
+    cleanups.push(async () => {
+      restarted.dispose();
+    });
+    await restarted.init();
+    await offerTimers.shift()!.fn();
+    await flush();
+    await flush();
+    expect(claimPlan).toHaveBeenCalledTimes(1);
   });
 });

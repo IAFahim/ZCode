@@ -3680,6 +3680,23 @@ const koKR: Record<string, string> = {
   "settings.taskAutoArchiveDays.option.7": "7일 후 보관",
   "settings.taskAutoArchiveDays.option.14": "14일 후 보관",
   "settings.taskAutoArchiveDays.option.30": "30일 후 보관",
+  // Quota watchdog auto-resume (new keys only; the original four rows fall back to en-US)
+  "settings.autoResume.commandHeartbeatMinutes": "명령 하트비트",
+  "settings.autoResume.commandHeartbeatMinutesDescription":
+    "모델이 실행 중인 명령을 기다릴 때 한 번의 대기가 지속되는 시간입니다. 대기가 끝날 때마다 진행 상황을 알려 주므로 30초마다 요청을 보낼 필요가 없습니다. 오래 걸리는 명령이 백그라운드로 넘어가는 시점은 바뀌지 않습니다.",
+  "settings.autoResume.compactHoldBeforeResetEnabled": "할당량 리셋 직전에는 압축 미루기",
+  "settings.autoResume.compactHoldBeforeResetEnabledDescription":
+    "실행 중인 작업이 하나뿐이고 할당량 리셋이 가까우면, 곧 돌아올 할당량을 소진하지 않도록 리셋 후까지 자동 압축을 미룹니다.",
+  "settings.autoResume.compactHoldBeforeResetMinutes": "리셋 얼마 전부터 미룰지",
+  "settings.autoResume.compactHoldBeforeResetMinutesDescription":
+    "할당량 리셋이 이 시간만큼 가까워지면 자동 압축을 미루고, 리셋 후에 다시 시작합니다.",
+  "settings.autoResume.autoClaimOffersEnabled": "한정 혜택 자동 수령",
+  "settings.autoResume.autoClaimOffersEnabledDescription":
+    "매일 무료 혜택이나 일회성 모델 보너스처럼 기간이 정해진 요금제 혜택을 자동으로 수령합니다.",
+  "settings.autoResume.startPlanAutoSwitchEnabled": "Start Plan 할당량 자동 사용",
+  "settings.autoResume.startPlanAutoSwitchEnabledDescription":
+    "선택한 모델에 Start Plan 할당량이 있으면 자동으로 Start Plan을 사용하고, 다 쓰면 유료 요금제로 돌아갑니다.",
+  "settings.autoResume.minutesValue": "{minutes}분",
   "settings.dataBaseDir": "데이터 저장 경로",
   "settings.dataBaseDirDescription":
     "앱 데이터의 루트 디렉터리입니다(기본값: 사용자 홈 디렉터리). 기존 데이터가 새 위치로 복사됩니다. .zcode/v2 접미사는 변경할 수 없습니다.",
@@ -6157,6 +6174,8 @@ const koKR: Record<string, string> = {
   "chat.reasoning.durationSeconds": "{seconds}초",
   "chat.contextUsage": "컨텍스트 사용량 {total} 중 {used}",
   "chat.contextUsage.title": "컨텍스트 창",
+  "chat.contextUsage.autoCompactStepDown": "더 일찍 압축",
+  "chat.contextUsage.autoCompactStepUp": "더 나중에 압축",
   "chat.contextUsageDescription":
     "프롬프트 텍스트, 도구 호출, 응답이 모두 이 컨텍스트 창을 공유합니다.",
   "chat.contextUsage.cacheHitRate": "평균 캐시 적중률",

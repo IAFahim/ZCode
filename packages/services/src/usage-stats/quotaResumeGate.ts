@@ -3,21 +3,31 @@ import {
   type CodingPlanResetStatusSnapshot,
   type CodingPlanResetType,
   type QuotaWatchdogSettings,
+  RESUME_QUOTA_WAKE_MARGIN_MS,
   type ResumeIntent,
   type ResumeIntentKind,
   type UsageEntitlementSnapshot,
 } from "@zcode/shared";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import type { ResumeIntentRepo } from "#src/session/resumeIntentRepo.js";
-import type { QuotaResumeDispatchPort, ResumeTaskBookkeeping } from "./quotaResumeTracker.js";
+import type {
+  QuotaProbeResult,
+  QuotaResumeDispatchPort,
+  ResumeTaskBookkeeping,
+} from "./quotaResumeTracker.js";
 import {
   claimTargetForFailure,
+  isQuotaSnapshotSuspect,
+  mergePromisedResetTime,
+  QUOTA_PROBE_INCONCLUSIVE_LIMIT,
+  quotaProbeDelayMs,
   RESUME_AFTER_CLAIM_DELAY_MS,
   RESUME_CLAIM_COOLDOWN_MS,
   RESUME_COMPACT_WAIT_MS,
   RESUME_FIVE_HOUR_CAP_CODES,
   RESUME_WEEK_CAP_CODES,
   resolveExhaustedRecheckAt,
+  shouldSaveCardForReset,
   type QuotaUsageObservation,
 } from "./quotaWatchdogDomain.js";
 import { RESUME_MAX_COMPACT_REJECTS } from "./quotaResumeSettlement.js";
@@ -70,8 +80,8 @@ export function mayClaimCard(
 export interface QuotaResumeGateDeps {
   resumeIntentRepo: ResumeIntentRepo;
   claim: QuotaResumeClaim;
-  /** v4 compact 维护命令与会话活动状态（compact 维护工作是否在跑）。 */
-  dispatch: Pick<QuotaResumeDispatchPort, "requestCompact" | "isCompactWorkActive">;
+  /** v4 compact 维护命令与会话活动状态（compact 维护工作是否在跑）；额度报告滞后时的真实探测（可选）。 */
+  dispatch: Pick<QuotaResumeDispatchPort, "requestCompact" | "isCompactWorkActive" | "probeQuota">;
   /** 每任务簿记（compact 已发起标记 / 被拒计数）与宿主全局的最近额度类失败时刻。 */
   bookkeeping: ResumeTaskBookkeeping;
   /** 最近一次核销成功的时刻（0 = 无，宿主全局）。 */
@@ -110,6 +120,75 @@ export function createQuotaResumeGate(deps: QuotaResumeGateDeps) {
       await deps.onCardClaimed(now);
     }
     return claimed;
+  }
+
+  /**
+   * 额度报告不可信时的真实探测。"available" = 探测通过（额度其实已恢复）；"quota" = 仍不可用；
+   * "other" = 没得到结论（网络 / 鉴权等）；null = 本次没有探测（不在不信任窗口外、节奏未到、无探测通道）。
+   * 探测不进对话历史，失败不消耗任何额度。
+   */
+  async function probeIfReportSuspect(
+    intent: ResumeIntent,
+    observation: QuotaObservation,
+    suspect: boolean,
+    now: number,
+  ): Promise<"available" | "quota" | "other" | null> {
+    const bookkeeping = deps.bookkeeping;
+    const taskId = intent.taskId;
+    if (!deps.dispatch.probeQuota || !suspect) return null;
+    if (now < (bookkeeping.quotaProbeDistrustUntil.get(taskId) ?? 0)) return null;
+    if (bookkeeping.quotaProbing.has(taskId)) return null;
+    const fails = bookkeeping.quotaProbeFails.get(taskId) ?? 0;
+    const lastProbeAt = bookkeeping.quotaProbedAt.get(taskId);
+    if (lastProbeAt !== undefined && now - lastProbeAt < quotaProbeDelayMs(fails)) return null;
+
+    bookkeeping.quotaProbing.add(taskId);
+    try {
+      let result: QuotaProbeResult;
+      try {
+        result = await deps.dispatch.probeQuota({
+          taskId,
+          workspacePath: intent.workspacePath,
+          workspaceIdentity: intent.workspaceIdentity,
+        });
+      } catch (error) {
+        result = { ok: false, kind: "other", detail: toErrorMessage(error) };
+      }
+      bookkeeping.quotaProbedAt.set(taskId, deps.now());
+      if (result.ok) {
+        bookkeeping.quotaProbeFails.delete(taskId);
+        bookkeeping.quotaProbeOtherStreak.delete(taskId);
+        bookkeeping.quotaProbeAdmitted.add(taskId);
+        serviceLogger.info("quota probe succeeded, quota report was stale", {
+          taskId,
+          nextResetTime: observation.usage.nextResetTime,
+          promisedResetAt: bookkeeping.quotaPromisedResetAt.get(taskId) ?? null,
+          waitingSince: bookkeeping.quotaWaitingSince.get(taskId) ?? null,
+          previousProbeFails: fails,
+        });
+        return "available";
+      }
+      bookkeeping.quotaProbeFails.set(taskId, fails + 1);
+      if (result.kind === "quota") {
+        bookkeeping.quotaProbeOtherStreak.delete(taskId);
+      } else {
+        bookkeeping.quotaProbeOtherStreak.set(
+          taskId,
+          (bookkeeping.quotaProbeOtherStreak.get(taskId) ?? 0) + 1,
+        );
+      }
+      serviceLogger.info("quota probe failed", {
+        taskId,
+        kind: result.kind,
+        probeFails: fails + 1,
+        otherStreak: bookkeeping.quotaProbeOtherStreak.get(taskId) ?? 0,
+        nextProbeDelayMs: quotaProbeDelayMs(fails + 1),
+        detail: result.detail?.slice(0, 300) ?? null,
+      });
+      return result.kind;
+    } finally {
+      bookkeeping.quotaProbing.delete(taskId);
+    }
   }
 
   /**
@@ -195,16 +274,53 @@ export function createQuotaResumeGate(deps: QuotaResumeGateDeps) {
 
     // ---- quota ----
     // 额度可读且有余量，或额度不可知：放行（不可知时为探测派发，节奏与次数由探测阶梯约束）。
-    if (!observation.usage.exhausted) return true;
+    if (!observation.usage.exhausted) {
+      // 报告已显示恢复：清掉等待 / 探测簿记。
+      bookkeeping.quotaWaitingSince.delete(intent.taskId);
+      bookkeeping.quotaPromisedResetAt.delete(intent.taskId);
+      bookkeeping.quotaProbeFails.delete(intent.taskId);
+      bookkeeping.quotaProbedAt.delete(intent.taskId);
+      bookkeeping.quotaProbeOtherStreak.delete(intent.taskId);
+      return true;
+    }
+    bookkeeping.quotaProbeAdmitted.delete(intent.taskId);
     // 刚核销过（冷却内快照滞后）：放行探测，不重复烧卡也不死等。
     if (now - deps.getLastClaimAt() < RESUME_CLAIM_COOLDOWN_MS) return true;
+    if (!bookkeeping.quotaWaitingSince.has(intent.taskId)) {
+      bookkeeping.quotaWaitingSince.set(intent.taskId, now);
+    }
+    // 报告仍带未来的重置时刻：记下它这一次承诺的重置（只取更早者）。重置一过报告可能不再带这个
+    // 时刻（或改带下一个）却继续显示耗尽——实机两次（2026-11-30 / 12-01）都是如此，所以不能只看
+    // 当前报告；它改口到更晚也不算数：自己的承诺都没兑现过的报告，这一轮里不再被当作事实。
+    const mergedPromise = mergePromisedResetTime(
+      bookkeeping.quotaPromisedResetAt.get(intent.taskId) ?? null,
+      observation.usage.nextResetTime,
+      now,
+    );
+    if (mergedPromise === null) bookkeeping.quotaPromisedResetAt.delete(intent.taskId);
+    else bookkeeping.quotaPromisedResetAt.set(intent.taskId, mergedPromise);
+    const promisedResetAt = bookkeeping.quotaPromisedResetAt.get(intent.taskId) ?? null;
+    const suspect = isQuotaSnapshotSuspect({
+      nextResetTime: observation.usage.nextResetTime,
+      promisedResetTime: promisedResetAt,
+      waitingSince: bookkeeping.quotaWaitingSince.get(intent.taskId) ?? null,
+      now,
+    });
+    // 报告说耗尽，但报告可能滞后：它承诺的重置已过（或已等得比任何 5 小时窗口都久）→ 用任务
+    // 自己的模型发一次最小的真实请求（不进对话历史）。通过 = 额度其实已恢复，立即续跑，也不必烧卡。
+    const probe = await probeIfReportSuspect(intent, observation, suspect, now);
+    if (probe === "available") return true;
 
     const claimEligible = mayClaimCard(
       deps.getLastClaimAt(),
       bookkeeping.lastQuotaFailureAt,
       settings.autoClaimResetCardsEnabled,
     );
-    if (claimEligible) {
+    // 探测没得到结论（网络 / 鉴权等）时不烧卡：报告本就可疑，额度可能其实已恢复，很快会再探一次。
+    // 但连续没结论达到上限后不再让探测挡路（探测通道可能自己坏了）：退回只看报告的规则。
+    const otherStreak = bookkeeping.quotaProbeOtherStreak.get(intent.taskId) ?? 0;
+    const inconclusive = otherStreak > 0 && otherStreak < QUOTA_PROBE_INCONCLUSIVE_LIMIT;
+    if (claimEligible && !inconclusive) {
       if (!observation.scope || !observation.resetSnapshot) {
         // 观测不完整（scope / 重置卡状态拉取失败）：短重试，不进入等重置的长等待。
         serviceLogger.warn("quota intent deferred, reset status unavailable", {
@@ -213,7 +329,18 @@ export function createQuotaResumeGate(deps: QuotaResumeGateDeps) {
         return defer(now + QUOTA_CLAIM_RETRY_MS);
       }
       const resetType = claimTargetForFailure("quota", null, observation.resetSnapshot, now);
-      if (resetType) {
+      if (
+        resetType === "FIVE_HOUR" &&
+        (shouldSaveCardForReset(observation.usage.nextResetTime, now) ||
+          shouldSaveCardForReset(promisedResetAt, now))
+      ) {
+        // 免费重置就在眼前（或刚过、报告滞后）：把 5 小时卡留给后面的窗口，改走下面的等重置路径。
+        serviceLogger.info("reset is imminent, keeping the reset card", {
+          taskId: intent.taskId,
+          nextResetTime: observation.usage.nextResetTime,
+          promisedResetAt,
+        });
+      } else if (resetType) {
         if (await claimIfAvailable(observation, resetType, now)) {
           // 核销成功：给服务端额度生效留余量后再续派发（本行已是 dispatched，单独重排；
           // 其余等待额度的意图由 onCardClaimed 一并提前）。
@@ -225,11 +352,42 @@ export function createQuotaResumeGate(deps: QuotaResumeGateDeps) {
     }
     // 无卡 / 不具备核销资格 / 未启用自动核销：等到 nextReset+裕量，但最长 RESUME_QUOTA_MAX_RECHECK_MS
     // 复核一次（卡可能出现、服务端可能提前恢复、快照可能滞后）。期间不派发，不产生空转 turn。
-    const nextEligibleAt = resolveExhaustedRecheckAt(observation.usage.nextResetTime, now);
+    const probedAt = bookkeeping.quotaProbedAt.get(intent.taskId);
+    const promisedWakeAt =
+      promisedResetAt === null ? null : promisedResetAt + RESUME_QUOTA_WAKE_MARGIN_MS;
+    let nextEligibleAt: number;
+    if (
+      suspect &&
+      deps.dispatch.probeQuota !== undefined &&
+      probedAt !== undefined &&
+      now >= (bookkeeping.quotaProbeDistrustUntil.get(intent.taskId) ?? 0)
+    ) {
+      // 报告不可信：按探测节奏复核（1→5→15→30 分钟一次）。已过的重置时刻不再把复核压成每分钟一次，
+      // 也不被 10 分钟的复核间隔拖慢；报告给出新的未来重置时刻时仍以它（与承诺时刻中更早者）为准。
+      const futureResetAt =
+        observation.usage.nextResetTime !== null && observation.usage.nextResetTime > now
+          ? observation.usage.nextResetTime
+          : null;
+      nextEligibleAt = Math.min(
+        resolveExhaustedRecheckAt(futureResetAt, now),
+        probedAt + quotaProbeDelayMs(bookkeeping.quotaProbeFails.get(intent.taskId) ?? 0),
+      );
+    } else {
+      nextEligibleAt = resolveExhaustedRecheckAt(observation.usage.nextResetTime, now);
+    }
+    if (promisedWakeAt !== null && promisedWakeAt > now) {
+      // 承诺的重置就在前面：重置一过（+ 裕量）立刻回到这里探测，不等 10 分钟的复核间隔。
+      nextEligibleAt = Math.min(nextEligibleAt, promisedWakeAt);
+    }
     await defer(nextEligibleAt);
     serviceLogger.info("quota intent deferred, quota exhausted", {
       taskId: intent.taskId,
       nextEligibleAt,
+      nextResetTime: observation.usage.nextResetTime,
+      promisedResetAt,
+      suspect,
+      probe,
+      probeFails: bookkeeping.quotaProbeFails.get(intent.taskId) ?? 0,
       autoClaim: settings.autoClaimResetCardsEnabled,
       claimEligible,
       hasCard:
@@ -259,6 +417,15 @@ export function createQuotaResumeGate(deps: QuotaResumeGateDeps) {
     }
     const resetType = claimTargetForFailure("quota", input.providerErrorCode, resetSnapshot, now);
     if (!resetType) return false;
+    if (resetType === "FIVE_HOUR" && shouldSaveCardForReset(observation.usage.nextResetTime, now)) {
+      // 免费重置就在眼前：不烧 5 小时卡。意图照常记为等待额度，重置后由 tick 提前放行。
+      serviceLogger.info("reset is imminent, keeping the reset card", {
+        trigger: "failure",
+        providerErrorCode: input.providerErrorCode,
+        nextResetTime: observation.usage.nextResetTime,
+      });
+      return false;
+    }
     return claimIfAvailable(observation, resetType, now);
   }
 

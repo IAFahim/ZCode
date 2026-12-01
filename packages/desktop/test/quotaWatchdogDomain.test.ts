@@ -1,19 +1,28 @@
 import { describe, expect, it } from "vitest";
 import {
+  CARD_SAVE_AFTER_RESET_MS,
+  CARD_SAVE_BEFORE_RESET_MS,
   claimTargetForFailure,
+  classifyQuotaProbeError,
   classifyTurnFailure,
   computeWakeDelayMs,
   createInitialWatchdogStatus,
+  hasQuotaResetPassed,
   isOpportunityTransientError,
+  isQuotaSnapshotSuspect,
   mayClaimCard,
+  mergePromisedResetTime,
   nextOpportunityCooldownUntil,
   observeQuotaUsage,
   planDispatchedFailureSettle,
+  QUOTA_PROBE_INCONCLUSIVE_LIMIT,
+  QUOTA_STALE_SNAPSHOT_AFTER_MS,
   quotaProbeDelayMs,
   remainingPercentFromEntitlement,
   resolveClaimTarget,
   resolveExhaustedRecheckAt,
   resumeInitialDelayMs,
+  shouldSaveCardForReset,
   transientRetryDelayMs,
   transitionWatchdogState,
   watchdogPollDelayMs,
@@ -673,5 +682,109 @@ describe("v3 派发 turn 失败后的结算裁决（spec.md §9.4）", () => {
       });
       expect(result.action.type, classification).toBe("exhausted");
     }
+  });
+});
+
+// ---- 额度报告滞后（实机回归 2026-11-30 / 12-01）----
+
+describe("额度报告滞后 → 真实探测（纯函数）", () => {
+  const MARGIN = RESUME_QUOTA_WAKE_MARGIN_MS;
+  const RESET = NOW + 3 * 60 * 60_000;
+
+  it("hasQuotaResetPassed：报告给出的、或它承诺过的重置已过（+ 裕量）即为真；都没有 / 还在未来为假", () => {
+    expect(hasQuotaResetPassed(RESET, null, RESET + MARGIN)).toBe(true);
+    expect(hasQuotaResetPassed(RESET, null, RESET + MARGIN - 1)).toBe(false);
+    expect(hasQuotaResetPassed(null, RESET, RESET + MARGIN)).toBe(true);
+    expect(hasQuotaResetPassed(null, null, RESET + MARGIN)).toBe(false);
+    // 报告改口到下一个窗口（未来）：承诺过的那个已过 → 仍为真。
+    expect(hasQuotaResetPassed(RESET + 5 * 60 * 60_000, RESET, RESET + MARGIN)).toBe(true);
+    expect(hasQuotaResetPassed(RESET + 5 * 60 * 60_000, null, RESET + MARGIN)).toBe(false);
+  });
+
+  it("mergePromisedResetTime：只记更早的承诺；报告改口到更晚、不再带、或已过的时刻都不改记", () => {
+    expect(mergePromisedResetTime(null, RESET, NOW)).toBe(RESET);
+    expect(mergePromisedResetTime(RESET, RESET + 5 * 60 * 60_000, NOW)).toBe(RESET);
+    expect(mergePromisedResetTime(RESET, null, NOW)).toBe(RESET);
+    expect(mergePromisedResetTime(RESET, NOW - 1, NOW)).toBe(RESET);
+    // 报告把重置提前：取更早者。
+    expect(mergePromisedResetTime(RESET, RESET - 10 * 60_000, NOW)).toBe(RESET - 10 * 60_000);
+    expect(mergePromisedResetTime(null, NOW - 1, NOW)).toBeNull();
+  });
+
+  it("isQuotaSnapshotSuspect：承诺的重置已过即不可信（即使报告已不再带它 / 改带下一个）；或已等超过 5 小时 15 分", () => {
+    // 重置前：报告带未来的重置，可信。
+    expect(
+      isQuotaSnapshotSuspect({
+        nextResetTime: RESET,
+        promisedResetTime: RESET,
+        waitingSince: NOW,
+        now: RESET - MARGIN,
+      }),
+    ).toBe(false);
+    // 重置已过：报告不再带重置时刻却仍显示耗尽（实机 12-01）。
+    expect(
+      isQuotaSnapshotSuspect({
+        nextResetTime: null,
+        promisedResetTime: RESET,
+        waitingSince: NOW,
+        now: RESET + MARGIN,
+      }),
+    ).toBe(true);
+    // 重置已过：报告改带下一个窗口却仍显示耗尽。
+    expect(
+      isQuotaSnapshotSuspect({
+        nextResetTime: RESET + 5 * 60 * 60_000,
+        promisedResetTime: RESET,
+        waitingSince: NOW,
+        now: RESET + MARGIN,
+      }),
+    ).toBe(true);
+    // 报告从未给过重置时刻：等得比任何窗口都久才不可信。
+    expect(
+      isQuotaSnapshotSuspect({
+        nextResetTime: null,
+        promisedResetTime: null,
+        waitingSince: NOW,
+        now: NOW + QUOTA_STALE_SNAPSHOT_AFTER_MS - 1,
+      }),
+    ).toBe(false);
+    expect(
+      isQuotaSnapshotSuspect({
+        nextResetTime: null,
+        promisedResetTime: null,
+        waitingSince: NOW,
+        now: NOW + QUOTA_STALE_SNAPSHOT_AFTER_MS,
+      }),
+    ).toBe(true);
+  });
+
+  it("classifyQuotaProbeError：业务码 / 用量类文案 = quota；网络、鉴权、模型配置 = other", () => {
+    expect(classifyQuotaProbeError("[1308] Usage limit reached for 5 hour")).toBe("quota");
+    expect(classifyQuotaProbeError("Error: [1310] Usage limit reached for week")).toBe("quota");
+    expect(
+      classifyQuotaProbeError("usage limit reached, your limit will reset at 2026-12-01 22:52:28"),
+    ).toBe("quota");
+    expect(classifyQuotaProbeError("fetch failed: ECONNRESET")).toBe("other");
+    expect(classifyQuotaProbeError("401 unauthorized")).toBe("other");
+    expect(classifyQuotaProbeError("model selection unavailable: session not loaded")).toBe(
+      "other",
+    );
+    expect(classifyQuotaProbeError("")).toBe("other");
+  });
+
+  it("shouldSaveCardForReset：重置前 10 分钟到重置后 3 分钟之间不烧 5 小时卡；其余时间照常", () => {
+    expect(shouldSaveCardForReset(RESET, RESET - CARD_SAVE_BEFORE_RESET_MS)).toBe(true);
+    expect(shouldSaveCardForReset(RESET, RESET - CARD_SAVE_BEFORE_RESET_MS - 1)).toBe(false);
+    expect(shouldSaveCardForReset(RESET, RESET)).toBe(true);
+    expect(shouldSaveCardForReset(RESET, RESET + CARD_SAVE_AFTER_RESET_MS)).toBe(true);
+    expect(shouldSaveCardForReset(RESET, RESET + CARD_SAVE_AFTER_RESET_MS + 1)).toBe(false);
+    expect(shouldSaveCardForReset(RESET, RESET + 60 * 60_000)).toBe(false);
+    // 没有重置时刻：无从判断，不省卡。
+    expect(shouldSaveCardForReset(null, NOW)).toBe(false);
+  });
+
+  it("探测耐心上限是有限次：连续没结论不会永远挡着核销", () => {
+    expect(QUOTA_PROBE_INCONCLUSIVE_LIMIT).toBeGreaterThanOrEqual(2);
+    expect(QUOTA_PROBE_INCONCLUSIVE_LIMIT).toBeLessThanOrEqual(8);
   });
 });

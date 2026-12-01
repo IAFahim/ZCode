@@ -336,7 +336,8 @@ const fallbackEnabled = enablePrivateFileKeyFallback({
     }),
   onReset: ({ status, ...event }) => {
     const detail = { ...event, platform: process.platform };
-    if (status === "reset") logger.info("[credential] 凭据密钥不可用，已备份并重置凭据存储", detail);
+    if (status === "reset")
+      logger.info("[credential] 凭据密钥不可用，已备份并重置凭据存储", detail);
     else if (status === "failed") logger.warn("[credential] 凭据存储自动重置失败", detail);
     else logger.info("[credential] 凭据存储自动重置已放弃（锁内复核不再满足）", detail);
   },
@@ -992,8 +993,12 @@ const rendererActionTraceRollout = createRendererActionTraceRollout({
   fetchConfig: electronClientConfigsFetcher,
   logger,
 });
+// 本 fork 的策略：OTLP 遥测无条件关闭。下面两个导出器（本地 TTFT 指标/trace、渲染进程操作 trace）
+// 之前直接读取 Main 的启动环境与 .env 里的 OTEL_* 变量，是 Agent 之外另一条独立的出口。
+// 这里固定传空 env，使它们和 Agent 侧一样拿不到 endpoint：不创建 exporter，enqueue 直接返回，
+// 不发起任何网络请求。渲染进程的采集与 IPC 保持原样，批次在导出器入口被丢弃。
 const localTtftExporter = createLocalTtftExporter({
-  env: { ...hostProcessLocalEnv, ...process.env },
+  env: {},
   version: ZCODE_VERSION || app.getVersion(),
   logger,
 });
@@ -1001,10 +1006,7 @@ ipcMain.on(PlatformChannels.ReportLocalTtftBatch, (_event, batch: unknown) =>
   localTtftExporter.enqueue(batch),
 );
 const rendererActionTraceBroker = createRendererActionTraceBroker({
-  exporter: createRendererActionTraceExporter({
-    ...hostProcessLocalEnv,
-    ...process.env,
-  }),
+  exporter: createRendererActionTraceExporter({}),
   logger,
 });
 let disposeRendererActionTraceIpc: (() => void) | undefined;

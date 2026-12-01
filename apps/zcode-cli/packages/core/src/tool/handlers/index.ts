@@ -21,6 +21,7 @@ import {
   RESUME_WORKFLOW_RUN_TOOL_NAME,
   SAVE_WORKFLOW_TOOL_NAME,
   SUBMIT_RESULT_TOOL_NAME,
+  TASK_OUTPUT_TOOL_NAME,
   WAIT_FOR_MCP_SERVERS_TOOL_NAME,
   type JsonSchema,
 } from "@zcode/contracts";
@@ -67,7 +68,7 @@ import { createSubmitResultToolEntry, submitResultToolEntry } from "./submit-res
 import { escalateToolEntry } from "./escalate.js";
 import { resolveWorkflowQuestionToolEntry } from "./resolve-workflow-question.js";
 import { fillWorkflowHoleToolEntry } from "./fill-workflow-hole.js";
-import { taskOutputToolEntry } from "./task-output.js";
+import { createTaskOutputToolEntry, taskOutputToolEntry } from "./task-output.js";
 import { taskStopToolEntry } from "./task-stop.js";
 import { readTopicResourceToolEntry } from "./read-topic-resource.js";
 import { amendWorkflowToolEntry } from "./amend-workflow.js";
@@ -196,6 +197,12 @@ export function isDynamicWorkflowToolName(toolName: string): boolean {
 interface RegisterBuiltInToolsOptions {
   includePluginDiscovery?: boolean;
   bashTimeoutPolicy?: BashTimeoutPolicy;
+  /**
+   * 命令心跳（AgentRuntimeConfig.commandHeartbeatMs）：TaskOutput 在任务仍在运行、省略 `timeout` 时
+   * 的等待间隔。注册有两个入口（runtime-tools.ts 的首次装配、embedded-search-branch.ts 的分支刷新），
+   * 两处都要传：刷新会用默认值重新注册全部内置工具，漏传就等于把配置冲回默认。
+   */
+  commandHeartbeatMs?: number;
   includeSkill?: boolean;
   includeAgent?: boolean;
   includeSendMessage?: boolean;
@@ -369,6 +376,10 @@ function resolveBuiltInToolEntryForBranch(
       bashTimeoutPolicy: options.bashTimeoutPolicy,
       embeddedSearchEnabled: options.embeddedSearchEnabled,
     });
+  }
+  // 与 Bash 同理：TaskOutput 的等待间隔来自运行时配置，条目按配置现建。
+  if (entry.metadata.name === TASK_OUTPUT_TOOL_NAME) {
+    return createTaskOutputToolEntry({ commandHeartbeatMs: options.commandHeartbeatMs });
   }
   if (entry.metadata.name === SUBMIT_RESULT_TOOL_NAME && options.submitResultSchema !== undefined) {
     return createSubmitResultToolEntry(options.submitResultSchema);

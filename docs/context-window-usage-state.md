@@ -66,10 +66,10 @@ provider registry(contextWindow changed)
 
 这是同一模型的能力元数据热更新，不产生模型切换 marker，也不重算已使用 token。
 
-## 自动压缩设置（2026-11-25 增补，2026-11-26 修订）
+## 自动压缩设置（2026-11-25 增补，2026-11-26 修订，2026-12-01 增补步进与重置前保持）
 
 chat 输入区 context 面板新增「自动压缩」开关与触发点选择（`autoCompactEnabled` /
-`autoCompactThresholdPercent`，AppSettings，10–100 的整数，默认开启 / 100）：
+`autoCompactThresholdPercent`，AppSettings，5–100 的整数，默认开启 / 100）：
 
 - **会话物化时**走 session runtime preferences 通道（与 memoryEnabled / toolSearchMode 同链路）：
   Host `resolveSessionRuntimePreferences` → CLI `resolveSessionStartupPreferences` →
@@ -92,10 +92,15 @@ chat 输入区 context 面板新增「自动压缩」开关与触发点选择（
 - 阈值口径与 context bar 同分母：threshold < 100 写入 `compact.usagePercentTrigger`，
   阈值 = floor(**完整上下文窗口** × pct/100)，并以统一算法阈值（effective − buffer）为上限——
   任何设置都不会比默认压缩得更晚。100（默认「自动」）不写入该字段，行为与历史版本逐位一致。
-- 面板档位为 100 / 90 / 75 / 50 / 30 / 20 / 10。窗口大小未知时只提供对任何窗口都安全的
-  100 / 90 / 75 / 50；窗口已知时，触发点低于 64K token 的档位不提供（压缩后的基线——系统提示、
-  工具定义与摘要——通常已有几万 token，再低会在每个模型步反复触发压缩）。当前已选值即使不在
-  候选内也保留显示。
+- 面板档位为 100 / 90 / 75 / 50 / 30 / 20 / 10，另有 5% 粒度的 −/+ 步进
+  （`chat-input-toolbar/autoCompactThresholdSteps.ts` 纯计算，`AutoCompactThresholdStepper` 展示）。
+  窗口大小未知时只提供对任何窗口都安全的 100 / 90 / 75 / 50；窗口已知时，触发点低于 64K token 的
+  取值不提供（压缩后的基线——系统提示、工具定义与摘要——通常已有几万 token，再低会在每个模型步
+  反复触发压缩）。当前已选值即使不在候选内也保留显示；从 100 往回走先落到 90。
+- **重置前压缩保持**（`compactHoldBeforeResetEnabled` 缺省开启，`compactHoldBeforeResetMinutes`
+  1–120、默认 20；Host `session/compactHoldPolicy.ts`）：额度重置前的 N 分钟内、且恰好只有一个
+  任务在跑时，忽略用户阈值、按统一算法尽量晚压缩，把压缩推迟到重置之后；保持与释放都即时下发。
+  多个任务并行时不保持。动机与规则见 docs/quota-watchdog/spec.md §12.4。
 - 分支（fork / inherit）会话继承父会话**当前生效**的策略（`runtime.getAutoCompactPolicy()`），
   包括父会话运行中经命令收到的更新；父 runtime 不支持该查询时回落默认"开启 + 统一算法"，
   fork 不会因此失败。

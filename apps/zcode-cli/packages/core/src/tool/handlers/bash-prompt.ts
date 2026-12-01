@@ -17,7 +17,8 @@ export function createBashProviderDescription(input: {
     "- Command output is displayed to you, not reliably to the user.",
     "- Workspace-controlled adb executables are blocked. Installed SDK adb outside the workspace is allowed; bare adb resolves through SDK paths and absolute PATH entries. Use an SDK absolute path if it is only configured in shell startup files. Android MCP tools are optional.",
     // 显式后台命令提交后清除前台 deadline，上限只约束前台命令。
-    `- \`timeout\` is in milliseconds: default ${input.defaultTimeoutMs}, max ${input.maxTimeoutMs} for a foreground command.`,
+    // 超时的结果是转后台而不是杀命令：不写明，模型会把到了超时当成失败，或用短 timeout 轮询 TaskOutput。
+    `- \`timeout\` is in milliseconds: default ${input.defaultTimeoutMs}, max ${input.maxTimeoutMs} for a foreground command. A foreground command that reaches it is moved to the background and keeps running: you will be notified when it exits even if you end your turn, and you wait for it with TaskOutput (block=true, no short timeout).`,
     // 前台长 sleep 在 validateInput 被拒（bash-semantics.ts），描述与规则读同一个阈值常量。
     `- \`run_in_background\` runs the command detached: it keeps running across turns and re-invokes you when it exits. No \`&\` needed. Foreground \`sleep\` of ${FOREGROUND_SLEEP_MIN_SECONDS} seconds or more is blocked; to wait on a condition, run an until-loop with \`run_in_background\`.`,
     "",

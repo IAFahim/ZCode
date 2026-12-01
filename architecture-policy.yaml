@@ -2494,10 +2494,16 @@ exceptions:
       - packages/services/src/usage-stats/quotaResumeSettlement.ts
       - packages/services/src/usage-stats/quotaResumeCommandGuard.ts
       - packages/services/src/session/autoCompactPolicySync.ts
+      - packages/services/src/session/compactHoldPolicy.ts
+      - packages/services/src/usage-stats/offerAutoClaim.ts
       - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/auto-compact-policy.ts
       - packages/ui/src/settings/AutoResumeSettingsCard.tsx
       - packages/ui/src/v4/useAutoResumeReport.ts
-    reason: 配额守护与自动续跑（docs/quota-watchdog/spec.md + tech-design.md，spec-first）：纯领域状态机 / sqlite 仓库（复用 tasks-index.sqlite，migration 0007）/ Host 侧单例服务（运行态唯一所有者，经 IUsageStatsService 可选契约暴露）/ 渲染器上报 hook 与设置卡。v3 把服务按职责拆成 quotaWatchdogService（额度观测 + 状态机 + tick 循环）、quotaResumeTracker（每任务派发与结局结算）、quotaResumeSettlement（结算纯函数）与 quotaResumeGate（派发前裁定），均低于 800 行上限。autoCompactPolicySync（Host）与 bootstrap v4 原生层的 auto-compact-policy（无依赖叶子映射）属同一用户设置——自动压缩开关 / 阈值的即时下发（docs/context-window-usage-state.md），与会话物化共用一份映射。与 offPeak 同构但未接管整个 legacy 目录；模块化收口留待单独的边界重构。
+      - packages/ui/src/chat-input-toolbar/autoCompactThresholdSteps.ts
+      - packages/ui/src/chat-input-toolbar/AutoCompactThresholdStepper.tsx
+      - packages/ui/src/lib/startPlanRecommendation.ts
+      - packages/ui/src/hooks/useStartPlanRecommendation.ts
+    reason: 配额守护与自动续跑（docs/quota-watchdog/spec.md + tech-design.md，spec-first）：纯领域状态机 / sqlite 仓库（复用 tasks-index.sqlite，migration 0007）/ Host 侧单例服务（运行态唯一所有者，经 IUsageStatsService 可选契约暴露）/ 渲染器上报 hook 与设置卡。v3 把服务按职责拆成 quotaWatchdogService（额度观测 + 状态机 + tick 循环）、quotaResumeTracker（每任务派发与结局结算）、quotaResumeSettlement（结算纯函数）与 quotaResumeGate（派发前裁定），均低于 800 行上限。autoCompactPolicySync（Host）与 bootstrap v4 原生层的 auto-compact-policy（无依赖叶子映射）属同一用户设置——自动压缩开关 / 阈值的即时下发（docs/context-window-usage-state.md），与会话物化共用一份映射。compactHoldPolicy 是同一项设置的另一条输入：额度重置前的保持期内按统一算法、不压缩。context 面板的自动压缩阈值 −/+ 步进（autoCompactThresholdSteps 纯计算 + AutoCompactThresholdStepper 展示）是同一项设置在 UI 侧的取值入口。offerAutoClaim（限时权益自动领取）挂在看门狗的定时循环上，领取后的权益直接进入同一份额度观测。startPlanRecommendation / useStartPlanRecommendation（发送时自动切到 Start Plan 权益模型、不可用时回落）与自动续跑同属"长任务不中断"的设置卡。与 offPeak 同构但未接管整个 legacy 目录；模块化收口留待单独的边界重构。
   - id: ui-more-locales-new-files
     rule: unmanaged-new-file
     paths:

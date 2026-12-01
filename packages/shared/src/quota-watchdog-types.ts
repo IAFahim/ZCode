@@ -11,7 +11,7 @@
  */
 export type QuotaWatchdogState = "idle" | "watching" | "claiming" | "waiting_reset" | "restored";
 
-/** 看门狗消费的 4 项设置（schema 见 validationAppSettings.ts；默认全开，opt-out）。 */
+/** 看门狗消费的设置（schema 见 validationAppSettings.ts；默认全开，opt-out）。 */
 export interface QuotaWatchdogSettings {
   autoResumeEnabled: boolean;
   autoClaimResetCardsEnabled: boolean;
@@ -19,6 +19,17 @@ export interface QuotaWatchdogSettings {
   quotaWatchThresholdPercent: number;
   /** 同一 task 连续自动续跑上限（无一次成功 turn 即停）。 */
   autoResumeMaxConsecutive: number;
+  /** 重置前压缩保持：额度重置前的窗口内且恰好只有一个任务在跑时，自动压缩等到重置之后。 */
+  compactHoldBeforeResetEnabled: boolean;
+  /** 重置前压缩保持的时间窗口（分钟 1–120）。 */
+  compactHoldBeforeResetMinutes: number;
+  /**
+   * 命令心跳：模型等待运行中的命令时一次等待的时长（分钟 1–120）；每次到期提示一次进度，
+   * 取代每 30 秒一次的请求。不改变命令转入后台的时机（Bash 默认 120 秒）。
+   */
+  commandHeartbeatMinutes: number;
+  /** 是否自动领取限时套餐权益（每日/一次性模型加赠）。 */
+  autoClaimOffersEnabled: boolean;
 }
 
 export const QUOTA_WATCHDOG_DEFAULT_SETTINGS: QuotaWatchdogSettings = {
@@ -26,6 +37,10 @@ export const QUOTA_WATCHDOG_DEFAULT_SETTINGS: QuotaWatchdogSettings = {
   autoClaimResetCardsEnabled: true,
   quotaWatchThresholdPercent: 10,
   autoResumeMaxConsecutive: 5,
+  compactHoldBeforeResetEnabled: true,
+  compactHoldBeforeResetMinutes: 20,
+  commandHeartbeatMinutes: 15,
+  autoClaimOffersEnabled: true,
 };
 
 /**
@@ -112,5 +127,19 @@ export function normalizeQuotaWatchdogSettings(
       20,
       QUOTA_WATCHDOG_DEFAULT_SETTINGS.autoResumeMaxConsecutive,
     ),
+    compactHoldBeforeResetEnabled: raw.compactHoldBeforeResetEnabled !== false,
+    compactHoldBeforeResetMinutes: clampInt(
+      raw.compactHoldBeforeResetMinutes,
+      1,
+      120,
+      QUOTA_WATCHDOG_DEFAULT_SETTINGS.compactHoldBeforeResetMinutes,
+    ),
+    commandHeartbeatMinutes: clampInt(
+      raw.commandHeartbeatMinutes,
+      1,
+      120,
+      QUOTA_WATCHDOG_DEFAULT_SETTINGS.commandHeartbeatMinutes,
+    ),
+    autoClaimOffersEnabled: raw.autoClaimOffersEnabled !== false,
   };
 }

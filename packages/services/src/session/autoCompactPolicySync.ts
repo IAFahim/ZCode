@@ -19,7 +19,7 @@ const serviceLogger = createServiceLogger("auto-compact-policy-sync");
 
 export interface AutoCompactPolicy {
   enabled: boolean;
-  /** 1–99 生效；缺省 = 统一算法（尽量晚压缩）。 */
+  /** 5–99 生效；缺省 = 统一算法（尽量晚压缩）。 */
   usagePercentTrigger?: number;
 }
 
@@ -27,6 +27,11 @@ export interface AutoCompactPolicySyncDeps {
   readSettings: () => Promise<
     Pick<AppSettings, "autoCompactEnabled" | "autoCompactThresholdPercent">
   >;
+  /**
+   * 此刻是否处于"重置前压缩保持"（见 compactHoldPolicy）：保持期内下发统一算法
+   * （usagePercentTrigger 缺省），把压缩推迟到额度重置之后。
+   */
+  getCompactHold?: () => boolean;
   /** 自当前 runtime 代际以来观察到处于运行态的会话（候选）。 */
   listCandidateSessions: () => ZCodeAgentSessionTarget[];
   /** sessions-index 最新态：正在 running / prewarming 的会话无需再确认。 */
@@ -36,11 +41,15 @@ export interface AutoCompactPolicySyncDeps {
   sendPolicy(target: ZCodeAgentSessionTarget, policy: AutoCompactPolicy): Promise<void>;
 }
 
-/** AppSettings → 下发给 Agent 的策略。100 等价于"未设置"。 */
+/**
+ * AppSettings → 下发给 Agent 的策略。100 等价于"未设置"。
+ * hold=true（重置前压缩保持）时忽略用户阈值，按统一算法尽量晚压缩。
+ */
 export function resolveAutoCompactPolicy(
   settings: Pick<AppSettings, "autoCompactEnabled" | "autoCompactThresholdPercent">,
+  hold = false,
 ): AutoCompactPolicy {
-  const percent = settings.autoCompactThresholdPercent;
+  const percent = hold ? 100 : settings.autoCompactThresholdPercent;
   // Bugfix：协议要求阈值为整数，非整数曾原样下发——命令面必然拒绝，签名永不记录，
   // 于是每一轮开始都重发一次必然失败的命令。非整数在此按"未设置"收口。
   return {
@@ -91,19 +100,23 @@ export function createAutoCompactPolicySync(deps: AutoCompactPolicySyncDeps) {
     }
   }
 
+  async function resolvePolicy(): Promise<AutoCompactPolicy> {
+    return resolveAutoCompactPolicy(await deps.readSettings(), deps.getCompactHold?.() ?? false);
+  }
+
   return {
     /** 会话开始新一轮：策略与当前设置不一致才下发。 */
     async syncOnTurnStart(target: ZCodeAgentSessionTarget): Promise<void> {
-      const policy = resolveAutoCompactPolicy(await deps.readSettings());
+      const policy = await resolvePolicy();
       if (pushed.get(target.sessionId) === policySignature(policy)) return;
       await push(target, policy);
     },
 
-    /** 设置变更：下发给所有仍 live 的候选会话。 */
+    /** 设置变更（或保持状态变化）：下发给所有仍 live 的候选会话。 */
     async syncLiveSessions(): Promise<void> {
       const candidates = deps.listCandidateSessions();
       if (candidates.length === 0) return;
-      const policy = resolveAutoCompactPolicy(await deps.readSettings());
+      const policy = await resolvePolicy();
       // 已是最新策略的会话不再重复下发（候选可能因别的设置键变更被带到）。
       const signature = policySignature(policy);
       const stale = candidates.filter((target) => pushed.get(target.sessionId) !== signature);

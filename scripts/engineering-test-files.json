@@ -185,5 +185,13 @@
   "scripts/test/audit-conversation-session-json-out.test.mjs",
   "packages/desktop/test/quotaWatchdogService.test.ts",
   "packages/desktop/test/autoCompactPolicySync.test.ts",
-  "packages/desktop/test/quotaResumeCommandGuard.test.ts"
+  "packages/desktop/test/quotaResumeCommandGuard.test.ts",
+  "packages/desktop/test/autoCompactThresholdSteps.test.ts",
+  "packages/desktop/test/startPlanAutoSelection.test.ts",
+  "packages/desktop/test/quotaWatchdogSettingsContract.test.ts",
+  "packages/desktop/test/telemetryHardOff.test.ts",
+  "packages/desktop/test/marketingTouchService.test.ts",
+  "apps/zcode-cli/packages/core/tests/command-heartbeat.test.ts",
+  "packages/desktop/test/offerAutoClaim.test.ts",
+  "packages/desktop/test/compactHoldPolicy.test.ts"
 ]

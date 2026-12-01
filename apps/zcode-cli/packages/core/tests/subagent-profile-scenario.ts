@@ -6,6 +6,7 @@ import {
   type ModelResult,
   type SessionId,
 } from "@zcode/contracts";
+import type { AgentRuntimeConfig } from "../src/runtime/types.js";
 import type { AgentProfile } from "../src/subagent/profile.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
@@ -40,7 +41,11 @@ export interface ChildRequest {
   request: ModelRequest;
 }
 
-export function setup(onChild?: (record: ChildRequest) => Promise<ModelResult>) {
+export function setup(
+  onChild?: (record: ChildRequest) => Promise<ModelResult>,
+  // 父 runtime 的附加配置，用于验证某个字段怎样传到子代理（例如 commandHeartbeatMs）。
+  runtimeConfig: Partial<AgentRuntimeConfig> = {},
+) {
   const sessionId = createSessionId();
   const store = createRecordingSubagentSessionStore();
   const events = createTestSessionEventStore();
@@ -54,7 +59,12 @@ export function setup(onChild?: (record: ChildRequest) => Promise<ModelResult>) 
   const load = vi.fn(async () => ({ activeAgents: [profile] }));
   const runtime = createTestAgentRuntime(
     sessionId,
-    { mode: "yolo", compact: { enabled: false }, titleGeneration: { enabled: false } },
+    {
+      mode: "yolo",
+      compact: { enabled: false },
+      titleGeneration: { enabled: false },
+      ...runtimeConfig,
+    },
     {
       sessionStore: store,
       eventStore: events,

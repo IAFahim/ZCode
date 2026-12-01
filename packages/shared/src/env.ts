@@ -8,8 +8,6 @@ export type ArmsRumEnv = "local" | "prod";
 // 非构建环境（如 e2e 测试的 mocha）下 define 不存在，用 typeof 检查 + fallback 避免 ReferenceError
 declare const __ZCODE_ENV__: string;
 declare const __ZCODE_PRODUCT_FLAVOR__: string;
-declare const __ZCODE_ARMS_RUM_ENDPOINT__: string;
-declare const __ZCODE_TELEMETRY_REPORT_ENDPOINT__: string;
 declare const __ZCODE_AUTO_UPDATE_ENABLED__: boolean;
 
 export function normalizeZCodeEnv(value: string | undefined): ZCodeEnv {
@@ -55,14 +53,17 @@ export const RUNTIME_ZCODE_DEBUG =
   typeof process !== "undefined" ? process.env.ZCODE_DEBUG : undefined;
 
 // ── 构建期可选能力（见 docs/desktop/build-time-optional-capabilities.md），未注入时一律关闭 ──
-/** ARMS RUM 上报地址；为空时 SDK 以 enable=false 初始化，不产生上报。 */
-export const ZCODE_ARMS_RUM_ENDPOINT: string =
-  typeof __ZCODE_ARMS_RUM_ENDPOINT__ !== "undefined" ? __ZCODE_ARMS_RUM_ENDPOINT__ : "";
-/** 事件上报（数仓）地址；为空时不上报。 */
-export const ZCODE_TELEMETRY_REPORT_ENDPOINT: string =
-  typeof __ZCODE_TELEMETRY_REPORT_ENDPOINT__ !== "undefined"
-    ? __ZCODE_TELEMETRY_REPORT_ENDPOINT__
-    : "";
+/**
+ * 本 fork 的策略：产品遥测、行为统计与崩溃上报无条件关闭，不提供任何开关。
+ * 下面两个端点因此固定为空串，不再读取构建期 define —— 即使构建环境变量
+ * （ZCODE_ARMS_RUM_ENDPOINT / ZCODE_TELEMETRY_REPORT_ENDPOINT）或
+ * config/private/build-defaults.json 配置了地址，也无法把它们重新打开。
+ * 导出名与类型保持不变，消费方无需改动；自动更新（紧随其后）不属于遥测，仍按原逻辑读取 define。
+ */
+/** ARMS RUM 上报地址；为空时 SDK 以 enable=false 初始化，主进程与渲染进程都不采集、不上报。 */
+export const ZCODE_ARMS_RUM_ENDPOINT: string = "";
+/** 事件上报（数仓）地址；为空时 telemetryCore 不发出任何 /event/report 请求。 */
+export const ZCODE_TELEMETRY_REPORT_ENDPOINT: string = "";
 /** 桌面自动更新是否启用。 */
 export const ZCODE_AUTO_UPDATE_ENABLED: boolean =
   typeof __ZCODE_AUTO_UPDATE_ENABLED__ !== "undefined" ? __ZCODE_AUTO_UPDATE_ENABLED__ : false;

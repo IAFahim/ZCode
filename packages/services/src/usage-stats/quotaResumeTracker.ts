@@ -3,6 +3,7 @@ import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import type { ResumeIntentRepo } from "#src/session/resumeIntentRepo.js";
 import {
   classifyTurnFailure,
+  QUOTA_PROBE_DISTRUST_MS,
   RESUME_ACTIVE_DEFER_LIMIT_MS,
   RESUME_ACTIVE_DEFER_MS,
   RESUME_DISPATCH_RETRY_MS,
@@ -77,7 +78,17 @@ export interface QuotaResumeDispatchPort {
   subscribeOutcome(
     input: QuotaResumeTarget & { expectedInputId: string; timeoutMs: number },
   ): TurnOutcomeWait;
+  /**
+   * 静默额度探测：用该任务的模型选择发一次最小的真实请求（不进对话历史，不开启 turn）。
+   * 额度报告滞后时以它为准（见 gate 的 runQuotaProbe）。可选：未提供时退回只看报告。
+   */
+  probeQuota?(target: QuotaResumeTarget): Promise<QuotaProbeResult>;
 }
+
+export type QuotaProbeResult =
+  | { ok: true }
+  | { ok: false; kind: "quota" | "other"; detail?: string };
+export type QuotaProbeOutcome = "available" | "quota" | "other";
 
 /** 每任务簿记（内存态；持久事实只有 resume_intents 行）。 */
 export interface ResumeTaskBookkeeping {
@@ -88,6 +99,25 @@ export interface ResumeTaskBookkeeping {
   compactAttempts: Map<string, number>;
   dispatchErrors: Map<string, number>;
   activityDeferrals: Map<string, { since: number; count: number }>;
+  /** 该 task 开始因"额度耗尽"而等待的时刻（额度报告是否滞后的判据，见 isQuotaSnapshotSuspect）。 */
+  quotaWaitingSince: Map<string, number>;
+  /**
+   * 额度报告最近一次承诺的重置时刻（仍在其未来时记下）。重置过后报告可能不再带、或改带下一个
+   * 重置时刻，却仍显示耗尽——"承诺过的重置已经过了"才是报告滞后的可靠判据（见 isQuotaSnapshotSuspect）。
+   */
+  quotaPromisedResetAt: Map<string, number>;
+  /** 静默额度探测的连续失败次数（1→5→15→30 分钟阶梯）。 */
+  quotaProbeFails: Map<string, number>;
+  /** 最近一次静默探测的时刻（阶梯节奏的起点）。 */
+  quotaProbedAt: Map<string, number>;
+  /** 连续没得到结论（网络 / 鉴权等）的探测次数：达到上限后退回只看报告的规则，绝不无限等探测。 */
+  quotaProbeOtherStreak: Map<string, number>;
+  /** 正在探测中的 task（同一 task 的探测不并发）。 */
+  quotaProbing: Set<string>;
+  /** 本次放行凭的是"探测通过"（真实 turn 若仍以额度类快速失败，据此改为不信任探测）。 */
+  quotaProbeAdmitted: Set<string>;
+  /** 在此时刻之前不再凭探测放行：最小请求过了而真实请求没过（额度见底）。 */
+  quotaProbeDistrustUntil: Map<string, number>;
   /** 最近一次处理过的失败签名（去重用；不随 forgetTask 清除，否则迟到的重复上报会复活意图）。 */
   lastFailure: Map<string, { signature: string; at: number }>;
   /** 最近一次额度类失败（宿主全局，核销资格判据，见 mayClaimCard）。 */
@@ -102,6 +132,14 @@ export function createResumeTaskBookkeeping(): ResumeTaskBookkeeping {
     compactAttempts: new Map(),
     dispatchErrors: new Map(),
     activityDeferrals: new Map(),
+    quotaWaitingSince: new Map(),
+    quotaPromisedResetAt: new Map(),
+    quotaProbeFails: new Map(),
+    quotaProbedAt: new Map(),
+    quotaProbeOtherStreak: new Map(),
+    quotaProbing: new Set(),
+    quotaProbeAdmitted: new Set(),
+    quotaProbeDistrustUntil: new Map(),
     lastFailure: new Map(),
     lastQuotaFailureAt: 0,
   };
@@ -395,6 +433,10 @@ export class QuotaResumeTracker {
       this.releaseDispatch(record);
       return;
     }
+    // 本次放行凭的是"静默探测通过"（额度报告滞后）：真实 turn 仍以额度类快速失败，说明最小请求
+    // 过了而真实请求没过。这种失败不计入续跑上限（探测每 30 分钟一次，不会空转），但一段时间内
+    // 不再凭探测放行。
+    const probeAdmitted = bookkeeping.quotaProbeAdmitted.delete(taskId);
     const plan = planDispatchedFailureSettle({
       classification: classified,
       intentKind: record.intent.kind,
@@ -402,13 +444,19 @@ export class QuotaResumeTracker {
       elapsedMs: Math.max(0, now - record.dispatchedAt),
       fastFails: bookkeeping.fastFails.get(taskId) ?? 0,
       compactAttempts: bookkeeping.compactAttempts.get(taskId) ?? 0,
-      maxConsecutive: settings.autoResumeMaxConsecutive,
+      maxConsecutive:
+        probeAdmitted && classified === "quota"
+          ? Number.MAX_SAFE_INTEGER
+          : settings.autoResumeMaxConsecutive,
       message,
       now,
     });
     bookkeeping.fastFails.set(taskId, plan.fastFails);
     bookkeeping.compactAttempts.set(taskId, plan.compactAttempts);
     if (plan.disarmCompact) bookkeeping.contextCompactArmed.delete(taskId);
+    if (probeAdmitted && classified === "quota") {
+      bookkeeping.quotaProbeDistrustUntil.set(taskId, now + QUOTA_PROBE_DISTRUST_MS);
+    }
     this.releaseDispatch(record);
 
     if (plan.action.type === "exhausted") {
@@ -529,6 +577,13 @@ export class QuotaResumeTracker {
     b.dispatchErrors.delete(taskId);
     b.activityDeferrals.delete(taskId);
     b.contextCompactArmed.delete(taskId);
+    b.quotaWaitingSince.delete(taskId);
+    b.quotaPromisedResetAt.delete(taskId);
+    b.quotaProbeFails.delete(taskId);
+    b.quotaProbedAt.delete(taskId);
+    b.quotaProbeOtherStreak.delete(taskId);
+    b.quotaProbeAdmitted.delete(taskId);
+    b.quotaProbeDistrustUntil.delete(taskId);
   }
 
   /** 释放一次在途派发的全部资源（标记 settled，迟到的重复结算据此放弃）。 */

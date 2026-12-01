@@ -425,6 +425,44 @@ export {
   type WatchdogRuntimeStatus,
 } from "./usage-stats/quotaWatchdogDomain.js";
 export {
+  classifyQuotaProbeError,
+  hasQuotaResetPassed,
+  isQuotaSnapshotSuspect,
+  mergePromisedResetTime,
+  shouldSaveCardForReset,
+  CARD_SAVE_AFTER_RESET_MS,
+  CARD_SAVE_BEFORE_RESET_MS,
+  QUOTA_PROBE_DISTRUST_MS,
+  QUOTA_PROBE_INCONCLUSIVE_LIMIT,
+  QUOTA_STALE_SNAPSHOT_AFTER_MS,
+} from "./usage-stats/quotaWatchdogDomain.js";
+export {
+  createOfferAutoClaim,
+  createEmptyOfferClaimState,
+  decideOfferClaims,
+  normalizeOfferClaimState,
+  resolveOfferClaimRetry,
+  OFFER_CHECK_INTERVAL_MS,
+  OFFER_CLAIM_RETRY_MS,
+  OFFER_ERROR_RETRY_MS,
+  OFFER_HANDLED_TTL_MS,
+  type OfferAutoClaim,
+  type OfferClaimState,
+} from "./usage-stats/offerAutoClaim.js";
+export {
+  OFFER_CHECKPOINT_KEY,
+  OFFER_INITIAL_DELAY_MS,
+} from "./usage-stats/quotaWatchdogService.js";
+export {
+  countRunningTasks,
+  createCompactHoldCoordinator,
+  resolveCompactHold,
+  COMPACT_HOLD_OBSERVATION_TTL_MS,
+  COMPACT_HOLD_MIN_OBSERVE_INTERVAL_MS,
+  COMPACT_HOLD_POLL_MS,
+  type CompactHoldCoordinator,
+} from "./session/compactHoldPolicy.js";
+export {
   createQuotaResumeGate,
   mayClaimCard,
   unknownQuotaObservation,
@@ -650,20 +688,30 @@ import {
 } from "./model-provider/accountRequestAuthService.js";
 import { createSourceServerWorkspaceService } from "./source-server-workspace/sourceServerWorkspaceService.js";
 import { createUsageStatsService } from "./usage-stats/usageStatsService.js";
+import { classifyQuotaProbeError, observeQuotaUsage } from "./usage-stats/quotaWatchdogDomain.js";
 import {
   QuotaWatchdogService,
   type QuotaResumeDispatchPort,
   type TurnOutcomeWaitResult,
 } from "./usage-stats/quotaWatchdogService.js";
-import { isOutcomeForInput, type QuotaResumeTarget } from "./usage-stats/quotaResumeTracker.js";
+import {
+  isOutcomeForInput,
+  type QuotaProbeResult,
+  type QuotaResumeTarget,
+} from "./usage-stats/quotaResumeTracker.js";
 import {
   sendAfterRuntimeReady,
   withUserTakeoverCancel,
 } from "./usage-stats/quotaResumeCommandGuard.js";
 import { ResumeIntentRepo } from "./session/resumeIntentRepo.js";
 import { createAutoCompactPolicySync } from "./session/autoCompactPolicySync.js";
+import {
+  createCompactHoldCoordinator,
+  COMPACT_HOLD_OBSERVATION_TTL_MS,
+  type CompactHoldCoordinator,
+} from "./session/compactHoldPolicy.js";
 import { createHostCommandEnvelope } from "./zcode-agent/zcodeV4HostCommand.js";
-import type { CodingPlanResetScopeRequest } from "@zcode/shared";
+import type { CodingPlanResetScopeRequest, ModelSelection } from "@zcode/shared";
 import { createCodingPlanSubscriptionService } from "./coding-plan-subscription/codingPlanSubscriptionService.js";
 import { createClientConfigService } from "./client-config/clientConfigService.js";
 import { IClientConfigService } from "./client-config/clientConfig.js";
@@ -2516,6 +2564,9 @@ export function createLocalServices(options: {
   // primaryWindowCoordinator 创建并复用已有窗口，renderer 刷新复用原 Host。以后支持多个主窗口时，
   // 删除需要改由 main 跨 Host 协调（docs/git/worktree.md §8.3）。
   const worktreeRemovalGate = createWorktreeRemovalGate();
+  // 重置前压缩保持（见 compactHoldPolicy）：协调器在看门狗装配处创建（晚于 Agent 服务），
+  // 这里先立 ref。保持期内新建 / 冷恢复的 runtime 与 live 会话拿到的都是"尽量晚压缩"策略。
+  const compactHoldRef: { current: CompactHoldCoordinator | null } = { current: null };
   const zcodeAgentService = createZCodeAgentService({
     credentialCipherProvider,
     reportPluginTelemetryEvent: options?.reportPluginTelemetryEvent,
@@ -2776,8 +2827,14 @@ export function createLocalServices(options: {
               agentAlwaysBackgroundEnabled: settings.agentAlwaysBackgroundEnabled !== false,
               memoryEnabled: settings.memoryEnabled === true,
               // 自动压缩（chat 输入区 context 面板可改）：新建/冷恢复 runtime 时生效。
+              // 重置前压缩保持期内按"尽量晚压缩"下发，把压缩推迟到额度重置之后。
               autoCompactEnabled: settings.autoCompactEnabled !== false,
-              autoCompactThresholdPercent: settings.autoCompactThresholdPercent ?? 100,
+              autoCompactThresholdPercent: compactHoldRef.current?.isHolding()
+                ? 100
+                : (settings.autoCompactThresholdPercent ?? 100),
+              // 长命令心跳：等待中的工具结果每 interval 附一行"已运行 N 分钟"，模型据此分段等待。
+              // 设置项为分钟（schema 已限 1–120）；运行侧还会再夹一次。
+              commandHeartbeatMs: (settings.commandHeartbeatMinutes ?? 15) * 60_000,
               modelContextBudgetStrategy,
               // user-execution 只消费 Shell；共享默认策略是统一 result schema 的兼容占位，
               // 不会覆盖 runtime-materialization 阶段已经固定的 strategy。
@@ -2806,6 +2863,8 @@ export function createLocalServices(options: {
   const autoCompactPolicyLogger = createServiceLogger("auto-compact-policy");
   const autoCompactPolicySync = createAutoCompactPolicySync({
     readSettings: () => settingService.get(),
+    // 重置前压缩保持期：live 会话也按"尽量晚压缩"下发（保持状态变化时由协调器触发 syncLiveSessions）。
+    getCompactHold: () => compactHoldRef.current?.isHolding() ?? false,
     listCandidateSessions: () => zcodeTaskIndexSyncer.liveSessionRefs(),
     getSessionActivity: (sessionId) => zcodeTaskIndexSyncer.getSessionActivity(sessionId),
     getSessionLifecycle: (target) => zcodeAgentService.getSessionLifecycle(target),
@@ -2839,6 +2898,8 @@ export function createLocalServices(options: {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+      // 在跑任务数变了：重置前压缩保持只看"恰好一个任务在跑"，重新评估。
+      void compactHoldRef.current?.evaluate("session-running");
     },
     // v4 命令只返回准入回执，退出保护必须消费权威会话状态而不是 RPC 在途数。
     reportActiveSessionCount: options?.taskRuntimeReporter?.onActiveSessionCountChanged
@@ -2958,13 +3019,17 @@ export function createLocalServices(options: {
   settingService.onDidUpdate((event) => {
     if (
       event.keys.includes("autoCompactEnabled") ||
-      event.keys.includes("autoCompactThresholdPercent")
+      event.keys.includes("autoCompactThresholdPercent") ||
+      event.keys.includes("compactHoldBeforeResetEnabled") ||
+      event.keys.includes("compactHoldBeforeResetMinutes")
     ) {
       void autoCompactPolicySync.syncLiveSessions().catch((error: unknown) => {
         autoCompactPolicyLogger.warn("auto-compact policy sync failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+      // 保持开关 / 窗口变了：立刻按新设置重新评估（evaluate 内部会经 onChange 再同步策略）。
+      void compactHoldRef.current?.evaluate("settings-changed");
     }
   });
   // 配额守护自动续跑：用户手动发送 prompt 即取消该 task 的在途自动续跑意图（spec §3.4
@@ -3304,6 +3369,46 @@ export function createLocalServices(options: {
           },
           isCompactWorkActive: (sessionId) =>
             zcodeTaskIndexSyncer.getSessionActivity(sessionId)?.hasCompactWork === true,
+          // 额度报告滞后时的真实探测（见 gate 的 probeIfReportSuspect）：用任务自己的模型发一次最小的
+          // 连通性请求（固定 "hi"、不带对话历史、输出上限 512 token）。不进对话；额度类失败不消耗额度。
+          probeQuota: async (target): Promise<QuotaProbeResult> => {
+            const base = {
+              workspacePath: target.workspacePath,
+              ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
+            };
+            let selection: ModelSelection;
+            try {
+              const snapshot = await zcodeAgentService.readSession({
+                ...base,
+                sessionId: target.taskId,
+                runtimePolicy: "existing-only",
+              });
+              const current = snapshot.settings.model.current;
+              if (!current) throw new Error("session has no model selection");
+              selection = current;
+            } catch (error) {
+              return {
+                ok: false,
+                kind: "other",
+                detail: `model selection unavailable: ${error instanceof Error ? error.message : String(error)}`,
+              };
+            }
+            try {
+              await zcodeAgentService.testModelConnectivity({
+                ...base,
+                selection,
+                signal: AbortSignal.timeout(75_000),
+              });
+              return { ok: true };
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              return {
+                ok: false,
+                kind: classifyQuotaProbeError(detail),
+                detail: detail.slice(0, 300),
+              };
+            }
+          },
           sendResumeText: async ({ resumeIntentId, inputId, ...target }) => {
             ensureTaskIndexed(target);
             await zcodeAgentService.ensureSessionReady(sessionTargetOf(target));
@@ -3419,21 +3524,60 @@ export function createLocalServices(options: {
             };
           },
         };
+        // 与闲时/MCP 共用同一"当前选中 Coding Plan 连接"裁定闭包，不另建解析路径。
+        const resolveResetScope = async (): Promise<CodingPlanResetScopeRequest | null> => {
+          const resolved = await offPeakCredentialResolverDeps.resolveAccountProvider();
+          if (!resolved) return null;
+          return { preferredProviderId: resolved.providerId, accountAccess: resolved.access };
+        };
         const quotaWatchdog = new QuotaWatchdogService({
           usageStatsService: usageStatsServiceImpl,
           resumeIntentRepo,
           settingService,
           dispatch: quotaResumeDispatchPort,
-          // 与闲时/MCP 共用同一"当前选中 Coding Plan 连接"裁定闭包，不另建解析路径。
-          resolveResetScope: async () => {
-            const resolved = await offPeakCredentialResolverDeps.resolveAccountProvider();
-            if (!resolved) return null;
-            return {
-              preferredProviderId: resolved.providerId,
-              accountAccess: resolved.access,
-            } satisfies CodingPlanResetScopeRequest;
+          resolveResetScope,
+          // 限时套餐权益自动领取（每日 / 一次性模型加赠）：预览与领取走 UI 手动领取的同一条路径。
+          offers: {
+            listPlans: async () =>
+              (await codingPlanSubscriptionService.getManualClaimPlanPreviews()).plans,
+            claimPlan: (planId) => codingPlanSubscriptionService.claimManualPlan({ planId }),
+          },
+          onOfferClaimed: async () => {
+            await providerRuntime.providerSettings.refresh("marketing-plan-claim");
           },
         });
+        // 重置前压缩保持（docs/quota-watchdog/spec.md）：恰好一个任务在跑且额度重置落在窗口内 →
+        // 自动压缩按"尽量晚"下发到重置之后。重置时刻优先用看门狗刚观测到的额度，过期才再取一次快照。
+        const compactHold = createCompactHoldCoordinator({
+          readSettings: async () => {
+            const settings = await settingService.get();
+            const minutes = Number.isFinite(settings.compactHoldBeforeResetMinutes)
+              ? Math.min(120, Math.max(1, settings.compactHoldBeforeResetMinutes ?? 20))
+              : 20;
+            return {
+              enabled: settings.compactHoldBeforeResetEnabled !== false,
+              windowMs: minutes * 60_000,
+            };
+          },
+          countRunningTasks: () => zcodeTaskIndexSyncer.runningTaskCount(),
+          observeNextResetTime: async () => {
+            const recent = quotaWatchdog.getRecentQuotaUsage(COMPACT_HOLD_OBSERVATION_TTL_MS);
+            if (recent) return recent.nextResetTime;
+            const scope = await resolveResetScope();
+            if (!scope) return null;
+            const snapshot = await usageStatsServiceImpl.getEntitlementSnapshot(scope);
+            return observeQuotaUsage(snapshot).nextResetTime;
+          },
+          onChange: () => {
+            void autoCompactPolicySync.syncLiveSessions().catch((error: unknown) => {
+              autoCompactPolicyLogger.warn("auto-compact policy sync failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+        });
+        compactHoldRef.current = compactHold;
+        compactHold.start();
         void quotaWatchdog.init().catch((error: unknown) => {
           quotaWatchdogLogger.warn("quota watchdog init failed", {
             error: error instanceof Error ? error.message : String(error),
