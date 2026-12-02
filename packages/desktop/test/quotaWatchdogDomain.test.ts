@@ -5,6 +5,7 @@ import {
   claimTargetForFailure,
   classifyQuotaProbeError,
   classifyTurnFailure,
+  cardWatchPollDelayMs,
   computeWakeDelayMs,
   createInitialWatchdogStatus,
   hasQuotaResetPassed,
@@ -32,6 +33,7 @@ import {
   RESUME_QUOTA_MAX_RECHECK_MS,
   WATCHING_CADENCE_MAX_MS,
   WATCHING_CADENCE_MIN_MS,
+  WAITING_RESET_CARD_WATCH_POLL_MS,
 } from "@zcode/services/node";
 import {
   QUOTA_WATCHDOG_DEFAULT_SETTINGS,
@@ -173,6 +175,48 @@ describe("配额守护状态机", () => {
     expect(result.status.wakeAt).toBe(nextResetTime + RESUME_QUOTA_WAKE_MARGIN_MS);
   });
 
+  it("waiting_reset：等待期间到了卡（renderer 轮询 / 服务端发放）→ claiming，wakeAt 清空、周期不变", () => {
+    const prev = {
+      ...createInitialWatchdogStatus(),
+      state: "waiting_reset" as const,
+      exhaustionCycleId: "cycle-1",
+      wakeAt: NOW + 3 * 60 * 60_000,
+    };
+    const result = transitionWatchdogState(
+      prev,
+      observation({
+        remainingPercent: 0,
+        nextResetTime: NOW + 3 * 60 * 60_000,
+        hasClaimableCard: true,
+      }),
+      SETTINGS,
+      NOW,
+      nextCycleId,
+    );
+    expect(result.status.state).toBe("claiming");
+    expect(result.status.wakeAt).toBeNull();
+    expect(result.status.exhaustionCycleId).toBe("cycle-1");
+    expect(result.quotaRestored).toBe(false);
+  });
+
+  it("waiting_reset：remaining > 0 优先于有卡 → RESTORED（额度已恢复就不烧卡）", () => {
+    const prev = {
+      ...createInitialWatchdogStatus(),
+      state: "waiting_reset" as const,
+      exhaustionCycleId: "cycle-1",
+      wakeAt: NOW - 1,
+    };
+    const result = transitionWatchdogState(
+      prev,
+      observation({ remainingPercent: 20, hasClaimableCard: true }),
+      SETTINGS,
+      NOW,
+      nextCycleId,
+    );
+    expect(result.quotaRestored).toBe(true);
+    expect(result.status.state).toBe("restored");
+  });
+
   it("claiming：卡消失且 remaining ≈0 → waiting_reset", () => {
     const prev = {
       ...createInitialWatchdogStatus(),
@@ -240,6 +284,20 @@ describe("看门狗轮询节奏", () => {
     expect(watchdogPollDelayMs("claiming", 0.5)).toBe(30_000);
     expect(watchdogPollDelayMs("idle", 50)).toBeNull();
     expect(watchdogPollDelayMs("waiting_reset", 0)).toBeNull();
+  });
+
+  it("看卡节奏：只在 waiting_reset + 有任务等额度 + 手里没卡时为 60s", () => {
+    expect(WAITING_RESET_CARD_WATCH_POLL_MS).toBe(60_000);
+    expect(cardWatchPollDelayMs("waiting_reset", false, true)).toBe(
+      WAITING_RESET_CARD_WATCH_POLL_MS,
+    );
+    // 已经看到卡：状态机这一轮就转 claiming，走它自己的 30s 节奏。
+    expect(cardWatchPollDelayMs("waiting_reset", true, true)).toBeNull();
+    // 没有任务在等额度：卡多久被核销都不影响工作，不加轮询。
+    expect(cardWatchPollDelayMs("waiting_reset", false, false)).toBeNull();
+    for (const state of ["idle", "watching", "claiming", "restored"] as const) {
+      expect(cardWatchPollDelayMs(state, false, true)).toBeNull();
+    }
   });
 
   it("wakeAt 延迟至少 1s，null 不驱动", () => {

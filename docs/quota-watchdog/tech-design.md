@@ -201,6 +201,10 @@ live snapshot 证实 remaining > 0**（事件与快照之间可能有新消耗�
   看门狗捕获后维持原状态与节奏，记录 `warn` 日志；连续失败沿用 usage 既有失败退避。
 - `quotaRestored` 判定：WAITING_RESET 唤醒后每 60s 取 snapshot，`remaining > 0`（count 或
   percentage 任一为正）即 RESTORED；checkpoint 写入周期 id，防重发。
+- WAITING_RESET 的看卡（v3.3）：该状态没有周期节奏，卡由 renderer 轮询 / 服务端 / 其它设备
+  发出时只有 `/status` 能看到。有额度类意图在等且 `lastClaimableCard` 为空时，
+  `cardWatchPollDelayMs` 让 `scheduleNextTick` 每 `WAITING_RESET_CARD_WATCH_POLL_MS`（60s）观测
+  一次；观察到卡即转 CLAIMING（spec §3.2）。
 
 ## 7. 重置卡认领：限流与对账规则（与 renderer Coordinator 完全一致）
 
@@ -210,7 +214,7 @@ live snapshot 证实 remaining > 0**（事件与快照之间可能有新消耗�
 | --- | --- | --- |
 | `GET /api/v1/coding-plan/reset/status` | :523-552 | 只读已发放机会 |
 | `POST /use` | :554-578 | `idempotency_key` + `reset_type: FIVE_HOUR\|WEEK`，成功 `used:true` |
-| `POST /opportunity` | :580-632 | 看门狗仅在主动状态（WATCHING / CLAIMING / WAITING_RESET）且冷却允许时调用，补位 renderer hidden 轮询真空；3301 → `granted:false + nextTryAt`；裸 429 → `coding_plan_reset_opportunity_throttled` |
+| `POST /opportunity` | :580-632 | 看门狗仅在主动状态（WATCHING / CLAIMING / WAITING_RESET）且冷却允许时调用，补位 renderer hidden 轮询真空；3301 → `granted:false + nextTryAt`；裸 429 → `coding_plan_reset_opportunity_throttled`。WAITING_RESET 里 status 出现可领的卡时不再调它，直接转 CLAIMING（v3.3） |
 | `POST /history/read` | :634-647 | 保持既有 UI 已读链路 |
 
 看门狗必须复刻的规则（来源 `packages/ui/src/lib/codingPlanQuotaResetCoordinator.ts` +
@@ -511,3 +515,26 @@ subagent / embedded-search 分支里引用 TaskOutput 的文案同步更新。
 41 分钟）；应用需要在前台才会续跑（不需要，宿主整夜在跑，卡的是报告）；"下一次探测"可以只看报告
 当前的重置时刻（不行，报告会改口或不再带它——所以要有承诺过的重置）；一次"额度仍不可用"的探测
 就足以验证报告改口后的新重置（不采用：整轮耗尽期间都保持探测，成本只是每 30 分钟一次最小请求）。
+
+## 17. v3.3 实施修订（2026-12-02）
+
+对应 spec §13。数据模型、schema 不变；状态机加一条边，排程加一个到期事项。
+
+**等待重置期间到的卡没被用（根因）**。`transitionWatchdogState` 的 `waiting_reset` 分支只看
+`remaining`，`hasClaimableCard` 被忽略；`watchdogPollDelayMs` 在该状态返回 null（只靠 `wakeAt`），
+`runAutoClaim` 在该状态只调 `/opportunity`——卡已经发出后服务端必然拒绝。2026-12-02 实机：
+卡在 16:01:31 发给了 renderer 的轮询，看门狗 16:01:47 还在问资格（`granted:false`），面板显示
+"1 reset available"，直到 16:02:18 用户手动发消息才经失败路径核销。
+
+| 位置 | 内容 |
+| --- | --- |
+| `quotaWatchdogDomain.ts` | `transitionWatchdogState`：`waiting_reset` + `hasClaimableCard` → `claiming`（`remaining > 0` 优先）；新常量 `WAITING_RESET_CARD_WATCH_POLL_MS` 60s；新纯函数 `cardWatchPollDelayMs(state, hasClaimableCard, quotaIntentWaiting)`，仅 `waiting_reset` + 无卡 + 有等待返回 60s |
+| `quotaWatchdogService.ts` | `scheduleNextTick` 把 `cardWatchPollDelayMs(…, autoClaimResetCardsEnabled && 有 kind="quota" 的 pending)` 并入 `delays`；`applyStateTransition` 已在迁移前刷新 `lastClaimableCard`，转 claiming 后 `runAutoClaim` 的 claiming 分支照常执行（省卡窗口 / 交给派发门 / 核销冷却 / `bringPendingForward`） |
+| `node.ts` | 导出 `cardWatchPollDelayMs`、`WAITING_RESET_CARD_WATCH_POLL_MS` |
+
+核销后的派发与其它路径一致：`lastClaimAt` 更新 → `nextEligibleAt = lastClaimAt + 10s` →
+`admitClaimedIntent` 在 `RESUME_CLAIM_COOLDOWN_MS` 内放行（报告仍显示耗尽也不拦）。
+
+**已证伪假设（v3.3）**：卡只在看门狗自己的 `/opportunity` 里产生（不是，renderer 可见时自己
+轮询，服务端也自行发放）；WAITING_RESET 里 `/opportunity` 被拒说明没有卡（不成立：已有卡时
+服务端必然拒绝，而看门狗每次 tick 都拿到了 `/status`，只是状态机不用它）。

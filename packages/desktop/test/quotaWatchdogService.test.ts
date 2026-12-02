@@ -7,6 +7,7 @@ import {
   QuotaWatchdogService,
   ResumeIntentRepo,
   CARD_SAVE_AFTER_RESET_MS,
+  CARD_SAVE_BEFORE_RESET_MS,
   OFFER_CHECK_INTERVAL_MS,
   OFFER_INITIAL_DELAY_MS,
   QUOTA_PROBE_DISTRUST_MS,
@@ -16,6 +17,7 @@ import {
   RESUME_CLAIM_COOLDOWN_MS,
   RESUME_COMPACT_WAIT_MS,
   RESUME_QUOTA_MAX_RECHECK_MS,
+  WAITING_RESET_CARD_WATCH_POLL_MS,
   type QuotaResumeDispatchPort,
   type QuotaWatchdogSettings,
   type TaskActivity,
@@ -745,6 +747,112 @@ describe("QuotaWatchdogService（v3 自动续跑）", () => {
     });
     h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
     await h.service.wake();
+    expect(h.dispatch.sent).toHaveLength(1);
+  });
+
+  it("等待重置期间卡由别处发出（不是看门狗自己申请的）：60s 内看到即核销续跑，不等派发门 10 分钟复核", async () => {
+    const h = await createHarness();
+    h.usage.state.usedPercent = 100;
+    h.usage.state.nextResetTime = T0 + 3 * 60 * 60_000;
+    await h.fail("t25", { providerErrorCode: "1308" });
+    h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
+    await h.service.wake();
+    // 无卡：看门狗问过一次资格被拒，任务挂在派发门的 10 分钟复核上。
+    expect(h.usage.state.opportunityCalls).toBe(1);
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    expect(h.dispatch.sent).toHaveLength(0);
+    expect(await active(h, "t25")).toMatchObject({
+      status: "pending",
+      nextEligibleAt: h.now() + RESUME_QUOTA_MAX_RECHECK_MS,
+    });
+    h.advance(WAITING_RESET_CARD_WATCH_POLL_MS);
+    await h.service.wake();
+    expect((await h.service.getQuotaWatchdogStatus())?.state).toBe("waiting_reset");
+
+    // 2026-12-02 实机：卡是 renderer 的轮询拿到的（面板已显示"1 reset available"），看门狗没有再调 /opportunity。
+    h.usage.state.fiveHourCards = 1;
+    h.advance(WAITING_RESET_CARD_WATCH_POLL_MS);
+    await h.service.wake();
+    expect(h.usage.state.opportunityCalls).toBe(1);
+    expect(h.usage.state.useCalls).toHaveLength(1);
+    expect(h.usage.state.useCalls[0]!.resetType).toBe("FIVE_HOUR");
+    expect(h.dispatch.sent).toHaveLength(0);
+    expect(await active(h, "t25")).toMatchObject({
+      status: "pending",
+      nextEligibleAt: h.now() + RESUME_AFTER_CLAIM_DELAY_MS,
+    });
+    h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
+    await h.service.wake();
+    expect(h.dispatch.sent).toHaveLength(1);
+    expect(h.dispatch.sent[0]!.taskId).toBe("t25");
+  });
+
+  it("排程：等待重置、有任务等额度且手里没卡 → 每 60s 看一次卡；没有任务在等 / 关闭自动核销 → 不看卡", async () => {
+    const h = await createHarness();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    const delays = () =>
+      setTimeoutSpy.mock.calls
+        .map((call) => call[1])
+        .filter((delay): delay is number => typeof delay === "number" && delay > 0);
+    h.usage.state.usedPercent = 100;
+    h.usage.state.nextResetTime = T0 + 3 * 60 * 60_000;
+    await h.fail("t26", { providerErrorCode: "1308" });
+    h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
+    await h.service.wake();
+    await flush();
+    h.advance(WAITING_RESET_CARD_WATCH_POLL_MS);
+    await h.service.wake();
+    await flush();
+    expect((await h.service.getQuotaWatchdogStatus())?.state).toBe("waiting_reset");
+    setTimeoutSpy.mockClear();
+    await h.service.wake();
+    await flush();
+    // 重置在 3 小时后、资格冷却与派发门复核都还差 9 分钟：看卡是最近的到期事项。
+    expect(delays()).toContain(WAITING_RESET_CARD_WATCH_POLL_MS);
+    expect(Math.min(...delays())).toBe(WAITING_RESET_CARD_WATCH_POLL_MS);
+
+    // 用户接管、没有任务在等：只剩重置唤醒与资格冷却，不看卡。
+    await h.service.cancelAutoResume({ taskId: "t26", reason: "user_manual_input" });
+    await flush();
+    setTimeoutSpy.mockClear();
+    await h.service.wake();
+    await flush();
+    expect(delays()).not.toContain(WAITING_RESET_CARD_WATCH_POLL_MS);
+
+    // 关闭自动核销：看门狗不许烧卡，也就不看卡。
+    h.settings.autoClaimResetCardsEnabled = false;
+    await h.fail("t27", { providerErrorCode: "1308" });
+    await flush();
+    setTimeoutSpy.mockClear();
+    await h.service.wake();
+    await flush();
+    expect(await active(h, "t27")).toMatchObject({ status: "pending" });
+    expect(delays()).not.toContain(WAITING_RESET_CARD_WATCH_POLL_MS);
+  });
+
+  it("等待重置期间到了卡，但免费重置就在眼前：这条新路径同样不烧 5 小时卡，重置过后直接续跑", async () => {
+    const h = await createHarness();
+    h.usage.state.usedPercent = 100;
+    h.usage.state.nextResetTime = T0 + 5 * 60_000;
+    await h.fail("t28", { providerErrorCode: "1308" });
+    h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
+    await h.service.wake();
+    h.advance(WAITING_RESET_CARD_WATCH_POLL_MS);
+    await h.service.wake();
+    expect((await h.service.getQuotaWatchdogStatus())?.state).toBe("waiting_reset");
+
+    h.usage.state.fiveHourCards = 1;
+    h.advance(WAITING_RESET_CARD_WATCH_POLL_MS);
+    await h.service.wake();
+    expect(h.usage.state.useCalls).toHaveLength(0);
+    expect((await h.service.getQuotaWatchdogStatus())?.state).toBe("claiming");
+
+    // 重置已过、额度恢复（省卡窗口也已过）：不烧卡直接续跑。
+    h.usage.state.usedPercent = 0;
+    h.usage.state.nextResetTime = T0 + 5 * 60 * 60_000;
+    h.advance(CARD_SAVE_BEFORE_RESET_MS + CARD_SAVE_AFTER_RESET_MS);
+    await h.service.wake();
+    expect(h.usage.state.useCalls).toHaveLength(0);
     expect(h.dispatch.sent).toHaveLength(1);
   });
 

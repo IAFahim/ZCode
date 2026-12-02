@@ -25,6 +25,11 @@ export const CLAIMING_CADENCE_MS = 30_000;
 export const WAITING_RESET_FALLBACK_POLL_MS = 5 * 60_000;
 /** waiting_reset 唤醒后的核实轮询间隔（spec §3.1：醒后每 60s 一次直至 remaining > 0）。 */
 export const RESET_VERIFY_POLL_MS = 60_000;
+/**
+ * waiting_reset 期间的看卡间隔（spec §3.2）：卡可能在等待期间才发出（renderer 轮询的 /opportunity
+ * 拿到、服务端自行发放、其它设备领取），只有 /status 会显示；有任务等额度且手里没卡时按此间隔观测。
+ */
+export const WAITING_RESET_CARD_WATCH_POLL_MS = 60_000;
 
 // 与 codingPlanQuotaResetCoordinator.ts 同值异源：granted → +10min；
 // denied(3301) → max(next_try_at, +5min)；瞬时错误 → +5min（复用幂等 key）；
@@ -84,7 +89,8 @@ export function transitionOnObservationError(prev: WatchdogRuntimeStatus): Watch
  * - watching：≤1% 且有卡 → claiming；≤0% 无卡 → waiting_reset；> 阈值 → RESTORED（发事件）回 idle。
  * - claiming：> 阈值 → RESTORED 回 idle（核销成功后的下一次观测走这里）；
  *   卡消失且 ≤0% → waiting_reset；否则保持。
- * - waiting_reset：remaining > 0 → RESTORED 回 idle；仍 ≈0 → 保持并刷新 wakeAt。
+ * - waiting_reset：remaining > 0 → RESTORED 回 idle；≤1% 且有卡 → claiming（等待期间到了卡）；
+ *   仍 ≈0 无卡 → 保持并刷新 wakeAt。
  * - remaining 未知（null）：任何状态都不迁移。
  */
 export function transitionWatchdogState(
@@ -169,6 +175,11 @@ export function transitionWatchdogState(
       if (remaining > 0) {
         return restored(prev.exhaustionCycleId);
       }
+      if (observation.hasClaimableCard) {
+        // 卡在等待期间到了（renderer 轮询 /opportunity 拿到、服务端自行发放、其它设备领取）：
+        // 交给 claiming 按既有守卫核销。没有这条边时卡只能等派发门的 10 分钟复核或下一次失败才被用上。
+        return { status: { ...prev, ...lastGood, state: "claiming", wakeAt: null }, quotaRestored: false };
+      }
       // 仍 ≈0：nextResetTime 后移（如重置卡改写锚点）或服务端未到点，刷新唤醒时刻。
       return {
         status: { ...prev, ...lastGood, wakeAt: wakeAtFor() },
@@ -195,7 +206,7 @@ export function transitionWatchdogState(
 
 /**
  * 轮询节奏（spec §3.1 表）。返回 null 表示不设周期定时器（idle/restored 被动）。
- * waiting_reset 由 wakeAt 驱动，不走该节奏。
+ * waiting_reset 由 wakeAt 驱动，不走该节奏；等卡时的看卡节奏另见 cardWatchPollDelayMs。
  */
 export function watchdogPollDelayMs(
   state: QuotaWatchdogState,
@@ -215,6 +226,20 @@ export function watchdogPollDelayMs(
     default:
       return null;
   }
+}
+
+/**
+ * waiting_reset 的看卡节奏：该状态平时只睡到 nextResetTime + 裕量，而卡可能在等待期间才发出
+ * （见 WAITING_RESET_CARD_WATCH_POLL_MS）。有任务等额度且手里没卡时每 60s 观测一次，卡一到
+ * 状态机就转 claiming；没有任务在等时不加这层轮询（卡到多久才核销都不影响工作）。
+ */
+export function cardWatchPollDelayMs(
+  state: QuotaWatchdogState,
+  hasClaimableCard: boolean,
+  quotaIntentWaiting: boolean,
+): number | null {
+  if (state !== "waiting_reset" || hasClaimableCard || !quotaIntentWaiting) return null;
+  return WAITING_RESET_CARD_WATCH_POLL_MS;
 }
 
 /** waiting_reset 的下次唤醒延迟（wakeAt 驱动；至少 1s 防止空转）。 */

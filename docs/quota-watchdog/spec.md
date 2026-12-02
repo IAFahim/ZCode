@@ -34,7 +34,8 @@ type QuotaWatchdogState =
   | "idle" // remaining > watch 阈值，被动节奏
   | "watching" // remaining ≤ 10%，自适应节奏
   | "claiming" // remaining ≤ 1% 且存在可认领重置卡，正在核销
-  | "waiting_reset" // remaining ≈ 0 且无卡可领；wakeAt = nextResetTime + 60s
+  | "waiting_reset" // remaining ≈ 0 且无卡可领；wakeAt = nextResetTime + 60s；
+                    // 等待期间 status 出现可领的卡 → claiming（§3.2，v3.3）
   | "restored"; // 观察到 remaining > 0，本耗尽周期内发一次 quotaRestored
 
 /** 自动续跑意图。持久化所有者是 resume_intents 表（每 task 至多一条 pending，见 §4）。 */
@@ -84,8 +85,10 @@ interface ResumeIntent {
         │      │                      ┌───────────────┐
         │      │                      │ WAITING_RESET │ wakeAt = nextResetTime+60s
         │      │                      └───────────────┘
-        │      │                            │ wake 后轮询证实 remaining > 0
-        │      │                            v
+        │      │                        │   ▲ status 出现可领的卡（等待期间到的卡，
+        │      │                        │   └─────────────── 回 CLAIMING 核销，v3.3）
+        │      │                        │ wake 后轮询证实 remaining > 0
+        │      │                        v
         │      └───────────────────── ┌──────────┐
         └──────────────────────────── │ RESTORED │ 发一次 quotaRestored → 回 IDLE
                                        └──────────┘
@@ -98,7 +101,7 @@ interface ResumeIntent {
 | IDLE（>10%） | 被动：复用既有 usage 刷新时机，不新增周期定时器 | entitlement snapshot |
 | WATCHING（≤10%） | `clamp(remaining × 30s, 20s, 2min)`（remaining 按百分比数值） | snapshot；进入时补查一次 reset status |
 | CLAIMING（≤1% 且有卡） | 30–45s | snapshot + status；满足冷却规则才 `/use` |
-| WAITING_RESET（0% 无卡） | 休眠到 `nextResetTime + 60s` 再醒 | 醒后每 60s 一次 snapshot，直至 remaining > 0 |
+| WAITING_RESET（0% 无卡） | 休眠到 `nextResetTime + 60s` 再醒；醒后每 60s 一次 snapshot，直至 remaining > 0。**有额度类意图在等且手里没卡时，等待期间每 60s 观测一次**（`WAITING_RESET_CARD_WATCH_POLL_MS`，v3.3），出现可领的卡即转 CLAIMING | snapshot + status |
 | RESTORED | 立即回到 IDLE 节奏 | 发 `quotaRestored`（一次） |
 
 规则：
@@ -121,6 +124,13 @@ interface ResumeIntent {
   规则与 Coordinator 完全一致；该参与方式等价于既有设计已容忍的"多一个窗口独立轮询参与者"
   （多窗口不做 leader election，由服务端幂等与限流兜底）。看门狗仍不做任何本地资格判断——
   是否发放由服务端在 `/opportunity` 里裁决。IDLE（remaining > 阈值）绝不触发。
+- **等待重置期间到的卡同样核销**（v3.3）：卡可能由 renderer 自己的轮询拿到（窗口可见时
+  Coordinator 的 `/opportunity`）、服务端自行发放或其它设备领取——这些路径看门狗不参与，
+  结果只在 `/status` 里显示（面板已经 "1 reset available"，看门狗却还认为无卡）。看门狗在
+  WAITING_RESET 观察到可领的卡即转 CLAIMING，按下面的冷却与省卡规则核销；有额度类续跑意图
+  在等且手里没卡时，等待期间每 60s 观测一次（`WAITING_RESET_CARD_WATCH_POLL_MS`），所以
+  无论卡从哪条路来，最多 60s 后被用上。没有任务在等、或开关关闭时不加这层轮询（前者不影响
+  工作，后者看门狗不许烧卡）。
 - 核销走既有 `POST /use`（idempotency_key + reset_type），语义与用户点击完全一致：
   - 优先核销 **FIVE_HOUR**；若无五小时卡仅有周卡，则核销 WEEK。两类都有时只用五小时卡
     （最小代价原则），周卡仍留给用户手动决策。
@@ -138,7 +148,7 @@ interface ResumeIntent {
 - 可见性：每次自动认领必须（1）弹系统级 toast 告知用户"已自动重置额度"，（2）进入既有
   重置 history 展示链路（与手动核销同一份 `used_at` 事实，不造第二条历史）。
 - 开关 `autoClaimResetCardsEnabled=false` 时：CLAIMING 状态不进入，remaining ≤ 1% 直接
-  落在 WAITING_RESET（若有 pending 额度类续跑意图，仍等自然重置唤醒）。
+  落在 WAITING_RESET（若有 pending 额度类续跑意图，仍等自然重置唤醒；等待期间也不看卡）。
 
 ### 3.3 失败任务自动续跑（auto-resume）
 
@@ -259,6 +269,7 @@ v1 暂缓（后续补齐）：renderer editUserQuery / 显式"停止自动重试
 | A | remaining 从 >10% 跨到 ≤10% | 进入 WATCHING，节奏切换为 `clamp(remaining×30s, 20s, 2min)`；>10% 期间不出现任何新增周期请求（日志证据） |
 | B | ≤1% 且 status 有 FIVE_HOUR 卡 | 自动认领恰好一次（`used:true` + 对账见新 `usedAt`）；与用户并发点击不双消费；toast + history 出现；对账循环内无 `/opportunity` 请求 |
 | B2 | ≤1% 且 status 无卡（含窗口 hidden 期间 Coordinator 未触发判断） | 看门狗按冷却规则触发 `/opportunity`；`granted=false` 或冷却未到则落 WAITING_RESET 等自然重置兜底；判断频率与 Coordinator 常量一致 |
+| B3 | WAITING_RESET 期间卡由别处发出（renderer 轮询拿到 / 服务端发放 / 其它设备领取），面板显示 "1 reset available" | 最多 60s 后看到并核销（`/use` 恰好一次，不再调 `/opportunity`）；核销 10s 后 pending 额度意图被派发；免费重置落在省卡窗口内时不烧卡，重置过后直接续跑（v3.3） |
 | C | 0% 无卡可领 | 进入 WAITING_RESET，`nextResetTime+60s` 唤醒；核实 remaining>0 后 `quotaRestored` 恰好一次；pending 额度意图被派发；成功后横幅清除 |
 | D | WAITING_RESET 期间关闭 App | 重启后从 last-good 快照重新挂起看门狗；到期意图被恢复认领；不重复发 `quotaRestored`（同耗尽周期） |
 | E | 瞬时失败 | 1min → 5min → 15min 三次派发（日志可见每档间隔）；三档后停止并出手动横幅 |
@@ -627,3 +638,37 @@ v4.0.0-watchdog.3 / .4 实机连续两晚暴露：**自动续跑没有在额度�
 - 启动 15 秒后领取可领权益，之后每 30 分钟一次；关闭开关后零请求；checkpoint 跨重启保留。
 - 恰好一个任务在跑 + 重置在窗口内 → 保持；两个任务 → 不保持；重置一过 → 释放并恢复用户阈值。
 - TaskOutput 等待 = 心跳间隔；心跳块文案与 Bash 描述不再诱导短轮询。
+
+## 13. v3.3 修订（2026-12-02：等待重置期间到的卡也核销）
+
+v4.0.0-watchdog.5 实机（2026-12-02）：15:28 额度耗尽，看门狗此后每 10 分钟问一次资格都被拒；
+16:01:31 卡发给了 renderer 自己的轮询，面板显示 "1 reset available"，看门狗却一直没用它——
+直到 16:02 用户自己回来发消息，走失败路径才核销续跑。
+
+### 13.1 原因
+
+状态机的 WAITING_RESET 只看 remaining：有卡也照样保持原状态（只有 remaining > 0 才离开）。
+而 WAITING_RESET 没有周期节奏——平时睡到 `nextResetTime + 60s`，其余醒来只发生在 `/opportunity`
+冷却到期或派发门的 10 分钟复核；并且 `runAutoClaim` 在 WAITING_RESET 只调 `/opportunity`，手里
+已经有卡时服务端必然拒绝。于是不是看门狗自己申请来的卡（renderer 轮询、服务端发放、其它设备
+领取）只能靠派发门的 10 分钟复核或下一次失败才被用上。
+
+### 13.2 修订
+
+- 状态机新增一条边：WAITING_RESET 观察到 `hasClaimableCard` → CLAIMING（`remaining > 0` 优先，
+  额度已恢复就不烧卡）。CLAIMING 的既有守卫全部照旧：省卡窗口、承诺的重置已过且有任务在等
+  时交给派发门先探测、核销冷却。
+- 看卡节奏（`cardWatchPollDelayMs` → `WAITING_RESET_CARD_WATCH_POLL_MS` 60s）：WAITING_RESET
+  且手里没卡且有额度类意图在等时，每 60s 观测一次；参与 `scheduleNextTick` 的最近到期计算。
+  没有任务在等、或 `autoClaimResetCardsEnabled=false` 时不加这层轮询。
+- 核销后与其它路径一致：`RESUME_AFTER_CLAIM_DELAY_MS`（10s）后派发，派发门在核销冷却内放行。
+
+不改变的：`/opportunity` 的节奏与规则（发不发卡仍只由服务端决定——16:01 之前被拒了 33 分钟，
+这一段不是客户端能控制的）；IDLE 不看卡；"没有任务在等时重置过后报告仍耗尽 → 照常核销"。
+
+### 13.3 验收补充
+
+- 等待重置期间卡由别处发出：60s 内看到即核销，不再调 `/opportunity`；10s 后派发（验收 B3）。
+- 重置就在省卡窗口内时到了卡：状态转 CLAIMING 但不烧 5 小时卡，重置过后直接续跑。
+- 排程：WAITING_RESET + 有任务在等 + 手里没卡 → 最近到期事项是 60s 看卡；用户接管后、关闭
+  自动核销后都不再看卡。

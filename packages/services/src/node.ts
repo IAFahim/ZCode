@@ -388,6 +388,7 @@ export {
   type QuotaWatchdogServiceDeps,
 } from "./usage-stats/quotaWatchdogService.js";
 export {
+  cardWatchPollDelayMs,
   claimTargetForFailure,
   classifyTurnFailure,
   computeWakeDelayMs,
@@ -420,6 +421,7 @@ export {
   RESUME_QUOTA_PROBE_BACKOFF_MS,
   WATCHING_CADENCE_MAX_MS,
   WATCHING_CADENCE_MIN_MS,
+  WAITING_RESET_CARD_WATCH_POLL_MS,
   type QuotaUsageObservation,
   type ResumeFailureClassification,
   type WatchdogRuntimeStatus,

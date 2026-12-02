@@ -14,6 +14,7 @@ import type { ISettingService } from "#src/setting/setting.js";
 import type { AutoResumeFailureReport, IUsageStatsService } from "./usageStats.js";
 import { createOfferAutoClaim, type OfferAutoClaim } from "./offerAutoClaim.js";
 import {
+  cardWatchPollDelayMs,
   computeWakeDelayMs,
   createInitialWatchdogStatus,
   hasQuotaResetPassed,
@@ -533,6 +534,16 @@ export class QuotaWatchdogService {
         const pending = await this.deps.resumeIntentRepo.listPending();
         const nextEligible = pending[0]?.nextEligibleAt;
         if (nextEligible !== undefined) delays.push(Math.max(nextEligible - now, 0));
+        // 等待重置期间到了卡（renderer 轮询拿到 / 服务端发放）：最多 60s 后看到并核销，
+        // 不用等派发门的 10 分钟复核或下一次失败。关闭自动核销时不看卡。
+        const cardWatchSettings = await this.readSettings();
+        const cardWatch = cardWatchPollDelayMs(
+          this.status.state,
+          this.lastClaimableCard,
+          cardWatchSettings.autoClaimResetCardsEnabled &&
+            pending.some((intent) => intent.kind === "quota"),
+        );
+        if (cardWatch !== null) delays.push(cardWatch);
       } catch {
         // 查询失败时按当前节奏继续。
       }
