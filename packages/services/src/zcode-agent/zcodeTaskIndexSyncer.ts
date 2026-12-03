@@ -192,7 +192,10 @@ export interface ZCodeTaskIndexSyncer {
    */
   getSessionActivity(
     sessionId: string,
-  ): Pick<SessionSummary, "phase" | "hasBackgroundWork" | "hasCompactWork"> | null;
+  ): Pick<
+    SessionSummary,
+    "phase" | "hasBackgroundWork" | "hasCompactWork" | "parentSessionId"
+  > | null;
   /**
    * 自其 workspace 的当前 runtime 代际以来观察到处于运行态的会话（候选的 live 会话）。
    * 宿主只能向确认 live 的会话发即时配置命令：对冷会话发命令会在 CLI 侧建出空 publisher，

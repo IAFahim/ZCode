@@ -23,9 +23,12 @@ import {
   type PluginSubagentModelSelectionOverrides,
   type SubAgentConfig,
   type SubagentsListMode,
+  type UsageEntitlementRequest,
+  type UsageEntitlementSnapshot,
   type ZCodeProvider,
 } from "@zcode/shared";
 import { normalizeSubagentModelSelection } from "./subagentModelSelection.js";
+import { createSubagentStartPlanRoute } from "./subagentStartPlanRoute.js";
 import { serializeSubagentMarkdown, parseSubagentMarkdown } from "./subagentMarkdown.js";
 import {
   resolveSubagentStateFile,
@@ -76,6 +79,12 @@ interface InstalledPluginRecord {
 
 interface SubagentsServiceOptions extends SubagentStorageOptions {
   isDesktopRuntime?: boolean;
+  /** 内置子代理 Start Plan 自动路由；桌面 Host 注入，独立 CLI 与测试不传即不启用。 */
+  startPlanRoute?: {
+    readEnabled(): Promise<boolean>;
+    getEntitlementSnapshot(request: UsageEntitlementRequest): Promise<UsageEntitlementSnapshot>;
+    refreshMs?: number;
+  };
 }
 
 interface PluginAgentDiscovery {
@@ -566,6 +575,8 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
     workspaceIdentity?: string;
   }): Promise<SubagentRuntimeConfig>;
   disposeAll(): void;
+  /** 设置变化后立即重算内置子代理的 Start Plan 路由；Host 内部调用，不暴露为 Renderer RPC。 */
+  refreshStartPlanRoute(): Promise<void>;
 } {
   let writeQueue = Promise.resolve();
   let disposed = false;
@@ -578,6 +589,19 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
     readStatePath: () => resolveSubagentStateFile(storageOptions),
     readState: readAgentStateAtPath,
   });
+  const startPlanRouteOptions = options?.startPlanRoute;
+  const startPlanRoute = startPlanRouteOptions
+    ? createSubagentStartPlanRoute({
+        readInput: async () => ({
+          enabled: await startPlanRouteOptions.readEnabled(),
+          stored: (await readAgentStateFile(storageOptions)).builtInModelSelectionOverrides,
+        }),
+        getEntitlementSnapshot: startPlanRouteOptions.getEntitlementSnapshot,
+        apply: runtimeConfig.setStartPlanRoute,
+        ...(startPlanRouteOptions.refreshMs ? { refreshMs: startPlanRouteOptions.refreshMs } : {}),
+      })
+    : null;
+  startPlanRoute?.start();
   function enqueue<T>(run: () => Promise<T>): Promise<T> {
     const queued = writeQueue.then(run, run);
     writeQueue = queued.then(
@@ -594,8 +618,10 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
   }
   const service = {
     readRuntimeConfig: runtimeConfig.read,
+    refreshStartPlanRoute: () => startPlanRoute?.refresh() ?? Promise.resolve(),
     disposeAll() {
       disposed = true;
+      startPlanRoute?.stop();
       runtimeConfig.dispose();
     },
     async prepareRuntimeState(workspace?: { workspacePath: string; workspaceIdentity?: string }) {
@@ -631,7 +657,10 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
           });
       }
       const state = await readAgentStateFile(storageOptions);
-      const builtInAgents = createBuiltInAgents(state.builtInModelSelectionOverrides);
+      // 设置页展示此刻生效的内置模型（含 Start Plan 自动路由），与运行时快照同一套规则。
+      const builtInAgents = createBuiltInAgents(
+        runtimeConfig.effectiveBuiltInOverrides(state.builtInModelSelectionOverrides),
+      );
       const fileAgents = await discoverFileAgents({
         diagnostics,
         includeUserAgents: capability.userScopeAvailable,

@@ -83,6 +83,12 @@ export interface QuotaResumeDispatchPort {
    * 额度报告滞后时以它为准（见 gate 的 runQuotaProbe）。可选：未提供时退回只看报告。
    */
   probeQuota?(target: QuotaResumeTarget): Promise<QuotaProbeResult>;
+  /**
+   * 该会话是否是子代理会话（有 parentSessionId）。子代理会话不续跑：额度是账户级的，子代理因额度
+   * 失败时父回合随后同样失败并拿到自己的意图；父回合早已结束，单独把续跑文案发进子代理会话只会在
+   * 无人等候的情况下重跑一遍。缺省按"不是"处理。
+   */
+  isSubagentSession?(sessionId: string): boolean;
 }
 
 export type QuotaProbeResult =
@@ -267,6 +273,11 @@ export class QuotaResumeTracker {
       }
       const settings = await this.deps.readSettings();
       if (!settings.autoResumeEnabled) return;
+      if (this.deps.dispatch.isSubagentSession?.(taskId)) {
+        // 子代理会话的失败不建意图；此前留下的行一并取消。
+        await this.cancel(taskId, "subagent_session");
+        return;
+      }
       const signature = failureSignature(input);
       await this.withTaskLock(taskId, async () => {
         // 去重必须与结算同处一把 task 锁内：v3 初版在锁外"先占签名再排队"，detector 与结局通道
@@ -621,6 +632,11 @@ export class QuotaResumeTracker {
     const bookkeeping = this.deps.bookkeeping;
     try {
       const now = this.deps.now();
+      // 子代理会话不续跑（见 QuotaResumeDispatchPort.isSubagentSession）：早先留下的意图走到这里也取消。
+      if (this.deps.dispatch.isSubagentSession?.(taskId)) {
+        await this.cancel(taskId, "subagent_session");
+        return;
+      }
       // 任务仍有在途活动（用户已接管 / compact 维护 turn 在跑）：不取消、不派发，稍后再看。
       // v2 的 isTaskActive 读的是 sqlite 状态列，从不为 running：该分支从未生效，
       // 而 1h 结局超时后又把仍在运行的长任务当成失败回队，造成重复续跑。

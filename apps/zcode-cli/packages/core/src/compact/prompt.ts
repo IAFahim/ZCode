@@ -178,6 +178,8 @@ export function buildCompactSummaryMessage(
     replStateCleared?: boolean;
     suppressFollowup?: boolean;
     transcriptPath?: string;
+    /** 宿主附带的提示原文（例如配额看门狗的满额发送提示）；放在消息最后。 */
+    trailingNote?: string;
   } = {},
 ): string {
   let message = `This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
@@ -201,6 +203,10 @@ ${formattedSummary}`;
   if (options.preservedMessagesKept) {
     message += `\n\n${PRESERVED_MESSAGES_NOTE}`;
   }
+
+  // 宿主提示放在最后：模型读完摘要和"继续"指令后，最后看到的就是它。
+  const trailingNote = options.trailingNote?.trim();
+  if (trailingNote) message += `\n\n${trailingNote}`;
 
   return message;
 }

@@ -587,8 +587,22 @@ export class QuotaWatchdogService {
     const now = this.now();
     const settings = await this.readSettings();
     const repo = this.deps.resumeIntentRepo;
-    const pending = await repo.listPending();
+    let pending = await repo.listPending();
     this.tracker.pruneFailureMemory(now);
+
+    if (settings.autoResumeEnabled) {
+      // 子代理会话不续跑（额度是账户级的，父回合随后同样失败并拿到自己的意图）。早先版本留下的行、
+      // 以及启动时索引里还认不出父会话的行，都在这里取消，不再进入观测、探测与派发。
+      const kept: typeof pending = [];
+      for (const intent of pending) {
+        if (this.deps.dispatch.isSubagentSession?.(intent.taskId)) {
+          await this.tracker.cancel(intent.taskId, "subagent_session");
+        } else {
+          kept.push(intent);
+        }
+      }
+      pending = kept;
+    }
 
     if (!settings.autoResumeEnabled && pending.length > 0) {
       // 设置关闭：批转取消（一次即可；cancelled 行不再进入 pending 列表）。

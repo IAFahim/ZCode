@@ -416,6 +416,68 @@ describe("v4 原生 setAutoCompactPolicy", () => {
   });
 });
 
+// 宿主提示（配额看门狗的满额发送提示）：只写 runtime 配置，下一次自动压缩时附在续跑消息末尾。
+describe("v4 原生 setPostCompactNote", () => {
+  function noteEnvelope(sessionId: string, payload: unknown): CommandEnvelope {
+    return {
+      type: "setPostCompactNote",
+      payload,
+      sessionId,
+      commandId: "cmd-note-1",
+    } as unknown as CommandEnvelope;
+  }
+
+  it("写入与清除：note 原样交给 runtime，null 转成清除", async () => {
+    const app = makeApp();
+    const executor = new V4CommandExecutor(makeHost(makeRecord(app)));
+    await executor.execute(noteEnvelope("s1", { note: "<full_send_note>…</full_send_note>" }));
+    expect(app.runtime.updateConfig).toHaveBeenLastCalledWith({
+      postCompactNote: "<full_send_note>…</full_send_note>",
+    });
+    await executor.execute(noteEnvelope("s1", { note: null }));
+    expect(app.runtime.updateConfig).toHaveBeenLastCalledWith({ postCompactNote: undefined });
+    expect(app.setModel).not.toHaveBeenCalled();
+    expect(app.setMode).not.toHaveBeenCalled();
+  });
+
+  it("非法载荷在协议边界被拒：缺 note / 空串以外的类型 / 未知字段 / 超长", () => {
+    const base = {
+      type: "setPostCompactNote",
+      sessionId: "s1",
+      commandId: "cmd-note-validate",
+      clientId: "test",
+      issuedAt: Date.now(),
+    };
+    for (const payload of [
+      {},
+      { note: 1 },
+      { note: "x", extra: true },
+      { note: "x".repeat(4001) },
+    ]) {
+      expect(parseCommandEnvelope({ ...base, payload }).ok).toBe(false);
+    }
+    for (const payload of [{ note: "x" }, { note: "" }, { note: null }]) {
+      expect(parseCommandEnvelope({ ...base, payload }).ok).toBe(true);
+    }
+  });
+
+  it("session 不存在：拒绝且不写配置", async () => {
+    const app = makeApp();
+    const executor = new V4CommandExecutor(makeHost(makeRecord(app)));
+    await expect(executor.execute(noteEnvelope("missing", { note: "x" }))).rejects.toThrow(
+      V4SessionNotFoundError,
+    );
+    expect(app.runtime.updateConfig).not.toHaveBeenCalled();
+  });
+
+  it("非 CAS、非行定位", () => {
+    const executor = new V4CommandExecutor(makeHost(makeRecord(makeApp())));
+    expect(executor.supports("setPostCompactNote")).toBe(true);
+    expect(COMMANDS_REQUIRING_BASE_REVISION.has("setPostCompactNote")).toBe(false);
+    expect(ROW_TARGETING_COMMANDS.has("setPostCompactNote")).toBe(false);
+  });
+});
+
 // R-19：createSession.config 消费共用件——请求 config 覆盖 runtime 缺省，
 // 只对差异部分生效并补发与 switch 命令同源的事件（日志自足）。
 // 分支继承（fork / inherit）：父会话当前生效的策略 → 分支的 session 启动偏好。

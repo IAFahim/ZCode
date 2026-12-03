@@ -4139,6 +4139,16 @@ const enUS: Record<string, string> = {
   "settings.autoResume.startPlanAutoSwitchEnabled": "Use Start Plan quota automatically",
   "settings.autoResume.startPlanAutoSwitchEnabledDescription":
     "Switch to Start Plan when it has quota for the selected model, and fall back to the paid plan once it is used up.",
+  "settings.autoResume.subagentStartPlanAutoRouteEnabled":
+    "Run built-in subagents on the Start Plan weekly pool",
+  "settings.autoResume.subagentStartPlanAutoRouteEnabledDescription":
+    "general-purpose and Explore subagents use the Start Plan weekly quota automatically while it has balance (your chosen model if the plan covers it, otherwise the plan's Flash model), and go back to your manual choice once it is used up. No more switching by hand.",
+  "settings.autoResume.fullSendMode": "Full send while a reset card is in hand",
+  "settings.autoResume.fullSendModeDescription":
+    "A five-hour reset card makes quota spent before the reset free, so the sooner the window is used up, the sooner it resets. Auto tells the agent to work through parallel subagents until the card is used, then return to the normal pace. The nudge rides on every compaction and every auto-resume.",
+  "settings.autoResume.fullSendModeAuto": "Auto (while a reset card is in hand)",
+  "settings.autoResume.fullSendModeAlways": "Always",
+  "settings.autoResume.fullSendModeOff": "Off",
   "settings.autoResume.minutesValue": "{minutes} min",
   "settings.taskAutoArchiveDays": "Archive retention",
   "settings.taskAutoArchiveDaysDescription":
@@ -5779,6 +5789,8 @@ const enUS: Record<string, string> = {
   "settings.subagents.tools.inherit": "Inherit tools",
   "settings.subagents.tools.all": "All tools",
   "settings.subagents.toggleAria": "Toggle {name}",
+  "settings.subagents.startPlanAutoRouteTurnedOff":
+    "Automatic Start Plan routing for subagents is now off because you chose a model yourself. You can turn it back on under Auto-resume.",
   "settings.subagents.delete.title": "Delete subagent",
   "settings.subagents.delete.description":
     'Are you sure you want to delete the subagent "{name}"? This action cannot be undone.',

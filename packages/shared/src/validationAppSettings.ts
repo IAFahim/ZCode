@@ -610,6 +610,11 @@ const appSettingsObjectSchema = z.object({
   autoClaimOffersEnabled: z.boolean().default(true),
   // 所选模型在 Start Plan 有额度时自动改用 Start Plan；用尽后回落到付费套餐。
   startPlanAutoSwitchEnabled: z.boolean().default(true),
+  // 内置子代理（general-purpose / Explore）自动走 Start Plan 周额度池：池里有余额就走，用尽回到手动选择。
+  subagentStartPlanAutoRouteEnabled: z.boolean().default(true),
+  // 满额发送：手里有重置卡时让主 Agent 多开子代理并行推进，尽快把额度用到重置点。
+  // auto = 仅在可用的五小时重置卡在手时；always = 一直；off = 关闭。
+  fullSendMode: z.enum(["auto", "always", "off"]).default("auto"),
   // 手改出的非法值（空串、超长）按未设置处理，不能让这一项把整份设置读坏。
   replyLanguage: replyLanguageSchema.optional().catch(undefined),
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).default([]),
@@ -741,6 +746,8 @@ export const appSettingsPatchSchema = z.object({
   commandHeartbeatMinutes: z.number().int().min(1).max(120).optional(),
   autoClaimOffersEnabled: z.boolean().optional(),
   startPlanAutoSwitchEnabled: z.boolean().optional(),
+  subagentStartPlanAutoRouteEnabled: z.boolean().optional(),
+  fullSendMode: z.enum(["auto", "always", "off"]).optional(),
   replyLanguage: replyLanguageSchema.optional(),
   lastWorkspaceSession: z.array(appWorkspaceSessionEntrySchema).optional(),
   lastActiveWorkspace: appWorkspaceSessionEntrySchema.nullable().optional(),

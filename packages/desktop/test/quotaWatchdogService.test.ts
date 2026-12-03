@@ -162,6 +162,7 @@ function createUsageStats() {
 function createDispatch() {
   const activity = new Map<string, TaskActivity>();
   const compactWork = new Set<string>();
+  const subagents = new Set<string>();
   const sent: SentResume[] = [];
   const compacts: Array<{ taskId: string }> = [];
   const waits: RecordedWait[] = [];
@@ -175,6 +176,7 @@ function createDispatch() {
   const port: QuotaResumeDispatchPort = {
     getTaskActivity: ({ taskId }) => activity.get(taskId) ?? "idle",
     isCompactWorkActive: (sessionId) => compactWork.has(sessionId),
+    isSubagentSession: (sessionId) => subagents.has(sessionId),
     sendResumeText: async (input) => {
       if (state.failSend) throw new Error("ZCODE_SESSION_TARGET_NOT_FOUND");
       sent.push({
@@ -206,7 +208,7 @@ function createDispatch() {
         : { ok: false, kind: "other", detail: "fetch failed: ECONNRESET" };
     },
   };
-  return { port, activity, compactWork, sent, compacts, waits, probes, state };
+  return { port, activity, compactWork, subagents, sent, compacts, waits, probes, state };
 }
 
 /** 让游离的 promise 链（结局结算 / 排程）跑完。 */
@@ -1444,5 +1446,40 @@ describe("QuotaWatchdogService（v3 自动续跑）", () => {
     await flush();
     await flush();
     expect(claimPlan).toHaveBeenCalledTimes(1);
+  });
+
+  // ---- 子代理会话不接管续跑 ----
+
+  it("子代理会话报额度失败时不建续跑意图，也不探测或派发", async () => {
+    const h = await createHarness();
+    h.dispatch.subagents.add("sess_subagent_1");
+    h.usage.state.usedPercent = 20;
+    await h.fail("sess_subagent_1", {
+      code: "model_rate_limited",
+      providerErrorCode: "1308",
+      message: "usage limit reached for 5 hour",
+    });
+    expect(await active(h, "sess_subagent_1")).toBeNull();
+    expect(h.dispatch.sent).toHaveLength(0);
+    expect(h.dispatch.probes).toHaveLength(0);
+  });
+
+  it("库里已有历史遗留的子代理待续跑行：下一次 tick 直接取消，既不探测也不派发", async () => {
+    const h = await createHarness();
+    // 模拟旧版本留下的待续跑行（建行时还没识别为子代理）。
+    await h.fail("sess_subagent_legacy", {
+      code: "model_rate_limited",
+      providerErrorCode: "1308",
+      message: "usage limit reached for 5 hour",
+    });
+    expect(await active(h, "sess_subagent_legacy")).toMatchObject({ status: "pending" });
+
+    h.dispatch.subagents.add("sess_subagent_legacy");
+    h.advance(RESUME_AFTER_CLAIM_DELAY_MS);
+    await h.service.wake();
+    expect(await active(h, "sess_subagent_legacy")).toBeNull();
+    expect(await effective(h, "sess_subagent_legacy")).toBeNull();
+    expect(h.dispatch.sent).toHaveLength(0);
+    expect(h.dispatch.probes).toHaveLength(0);
   });
 });

@@ -24,16 +24,21 @@ export const MIN_COMMAND_HEARTBEAT_MS = 60_000;
 export const MAX_COMMAND_HEARTBEAT_MS = 120 * 60_000;
 const MS_PER_MINUTE = 60_000;
 
+/** 「子智能体总在后台运行」开启时描述里多出的一条：TaskOutput 对运行中的子代理不等待。 */
+export const TASK_OUTPUT_ALWAYS_BACKGROUND_DESCRIPTION_LINE =
+  "\n- For a running local_agent task: TaskOutput never waits, even with block=true — it returns the status at once, and a <task-notification> wakes you when the sub-agent completes, even if your turn has ended. Do not poll a sub-agent with TaskOutput: do other useful work, or end your turn if there is none; the user can keep talking to you while it runs.";
+
 /**
  * TaskOutput 的 provider 描述。心跳间隔随运行时配置变化时写「当前值」，默认值写「默认值」：
  * 描述是模型判断「再等一次要多久」的依据，固定写 15 分钟会对改过设置的用户说错。
+ * agentAlwaysBackground 为真时多一条：子代理运行中不等，结果由完成通知送回。
  */
 export function createTaskOutputProviderDescription(
-  input: { commandHeartbeatMs?: number } = {},
+  input: { commandHeartbeatMs?: number; agentAlwaysBackground?: boolean } = {},
 ): string {
   return `DEPRECATED: Background tasks return their output file path in the tool result, and you receive a <task-notification> with the same path when the task completes.
 - For bash tasks: prefer using the Read tool on that output file path — it contains stdout/stderr.
-- For local_agent tasks: use the Agent tool result directly. Do NOT Read the .output file — it is a symlink to the full subagent conversation transcript (JSONL) and will overflow your context window.
+- For local_agent tasks: use the Agent tool result directly. Do NOT Read the .output file — it is a symlink to the full subagent conversation transcript (JSONL) and will overflow your context window.${input.agentAlwaysBackground ? TASK_OUTPUT_ALWAYS_BACKGROUND_DESCRIPTION_LINE : ""}
 - For remote_agent tasks: prefer using the Read tool on the output file path — it contains the streamed remote session output (same as bash).
 
 - Retrieves output from a running or completed task (background shell, agent, or remote session)
@@ -144,6 +149,12 @@ export const TaskOutputResultSchema = z
     retrieval_status: z.enum(["success", "not_ready", "timeout"]),
     task: TaskOutputTaskSchema.nullable(),
     heartbeat: TaskOutputHeartbeatSchema.optional(),
+    /**
+     * 子代理不等待：「子智能体总在后台运行」开启时，block=true 遇到运行中的 local_agent 任务
+     * 立即按 not_ready 返回（没有等过），由完成通知把结果送回；模型可见文本里对应
+     * `<deferred_agent_wait>` 块。标记本身只是 true，事实在 retrieval_status / task 里。
+     */
+    deferred_agent_wait: z.literal(true).optional(),
   })
   .strict();
 

@@ -2490,6 +2490,7 @@ exceptions:
       - packages/services/src/usage-stats/quotaWatchdogService.ts
       - packages/services/src/usage-stats/quotaResumeClaim.ts
       - packages/services/src/usage-stats/quotaResumeGate.ts
+      - packages/services/src/usage-stats/quotaResumeProbe.ts
       - packages/services/src/usage-stats/quotaResumeTracker.ts
       - packages/services/src/usage-stats/quotaResumeSettlement.ts
       - packages/services/src/usage-stats/quotaResumeCommandGuard.ts
@@ -2504,6 +2505,15 @@ exceptions:
       - packages/ui/src/lib/startPlanRecommendation.ts
       - packages/ui/src/hooks/useStartPlanRecommendation.ts
     reason: 配额守护与自动续跑（docs/quota-watchdog/spec.md + tech-design.md，spec-first）：纯领域状态机 / sqlite 仓库（复用 tasks-index.sqlite，migration 0007）/ Host 侧单例服务（运行态唯一所有者，经 IUsageStatsService 可选契约暴露）/ 渲染器上报 hook 与设置卡。v3 把服务按职责拆成 quotaWatchdogService（额度观测 + 状态机 + tick 循环）、quotaResumeTracker（每任务派发与结局结算）、quotaResumeSettlement（结算纯函数）与 quotaResumeGate（派发前裁定），均低于 800 行上限。autoCompactPolicySync（Host）与 bootstrap v4 原生层的 auto-compact-policy（无依赖叶子映射）属同一用户设置——自动压缩开关 / 阈值的即时下发（docs/context-window-usage-state.md），与会话物化共用一份映射。compactHoldPolicy 是同一项设置的另一条输入：额度重置前的保持期内按统一算法、不压缩。context 面板的自动压缩阈值 −/+ 步进（autoCompactThresholdSteps 纯计算 + AutoCompactThresholdStepper 展示）是同一项设置在 UI 侧的取值入口。offerAutoClaim（限时权益自动领取）挂在看门狗的定时循环上，领取后的权益直接进入同一份额度观测。startPlanRecommendation / useStartPlanRecommendation（发送时自动切到 Start Plan 权益模型、不可用时回落）与自动续跑同属"长任务不中断"的设置卡。与 offPeak 同构但未接管整个 legacy 目录；模块化收口留待单独的边界重构。
+  - id: quota-watchdog-full-send-subagents
+    rule: unmanaged-new-file
+    paths:
+      - packages/services/src/session/fullSendPace.ts
+      - packages/shared/src/subagent-start-plan-route.ts
+      - packages/services/src/subagents/subagentStartPlanRoute.ts
+      - packages/services/src/subagents/subagentRuntimeConfig.ts
+      - apps/zcode-cli/packages/core/src/runtime/helpers/subagent-compact-policy.ts
+    reason: 配额守护 v3.4（docs/quota-watchdog/spec.md §14）。fullSendPace 是看门狗装配处创建的 Host 侧协调器（手里有五小时重置卡时让主 Agent 并行推进，卡用掉后回到平常节奏），挂在同一张 Auto-resume 设置卡上。subagent-start-plan-route 是纯规则（Start Plan 自己的额度快照 → 此刻生效的内置子代理模型覆盖，不改写用户保存的选择），subagentStartPlanRoute 是它的 2 分钟刷新器；subagentRuntimeConfig 是子代理运行时快照的唯一所有者（v3.2 引入，CLI 每个父回合拉取），设置页与运行时读同一份生效覆盖。subagent-compact-policy 是 CLI core 的无依赖叶子（子代理继承父会话压缩策略里与模型无关的几项）。与 offPeak 同构但未接管整个 legacy 目录；模块化收口留待单独的边界重构。
   - id: ui-more-locales-new-files
     rule: unmanaged-new-file
     paths:

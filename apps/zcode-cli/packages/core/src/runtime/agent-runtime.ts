@@ -620,7 +620,10 @@ export interface AgentRuntime {
   closeBrowserSession(): Promise<void>;
   closeOwnedWork(): Promise<void>;
   updateConfig(
-    patch: Pick<AgentRuntimeConfig, "mode" | "planEnabled" | "outputStyle" | "compact">,
+    patch: Pick<
+      AgentRuntimeConfig,
+      "mode" | "planEnabled" | "outputStyle" | "compact" | "postCompactNote"
+    >,
   ): void;
   initializeSessionShellEnvironmentIfNeeded(
     selection: ExecutionShellSelection | (() => ExecutionShellSelection),

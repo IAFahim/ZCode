@@ -538,3 +538,33 @@ subagent / embedded-search 分支里引用 TaskOutput 的文案同步更新。
 **已证伪假设（v3.3）**：卡只在看门狗自己的 `/opportunity` 里产生（不是，renderer 可见时自己
 轮询，服务端也自行发放）；WAITING_RESET 里 `/opportunity` 被拒说明没有卡（不成立：已有卡时
 服务端必然拒绝，而看门狗每次 tick 都拿到了 `/status`，只是状态机不用它）。
+
+## 18. v3.4 实施修订（2026-12-03）
+
+对应 spec §14。状态机、schema、既有设置都不变；新增 2 项设置、1 个 v4 命令、2 个 Host 协调器。
+
+```ts
+subagentStartPlanAutoRouteEnabled: z.boolean().default(true),
+fullSendMode: z.enum(["auto", "always", "off"]).default("auto"),
+```
+
+| 位置 | 内容 |
+| --- | --- |
+| `packages/shared/src/subagent-start-plan-route.ts` | 纯规则：`resolveStartPlanPool`（Start Plan 自己的快照 → usable / empty / unknown，快照超过 10 分钟算 unknown）、`resolveSubagentStartPlanOverrides`（生效覆盖，不改写用户保存的选择）、`resolveSubagentStartPlanProviderId`（跟随已有覆盖的家族） |
+| `packages/services/src/subagents/subagentStartPlanRoute.ts` | 每 2 分钟拉一次 Start Plan 额度快照（`getEntitlementSnapshot({ preferredProviderId })`），失败沿用上一份；单飞；`start()` 立即刷新一次 |
+| `subagentsService.ts` | `startPlanRoute` 选项（`readEnabled` + `getEntitlementSnapshot`）；`refreshStartPlanRoute()`；`list()` 用 `runtimeConfig.effectiveBuiltInOverrides(…)`，设置页显示生效模型 |
+| `subagentRuntimeConfig.ts` | `setStartPlanRoute(route)`；`publish()` 把生效覆盖写进每个 workspace 的运行时快照（CLI 每个父回合拉取，下一回合生效） |
+| `packages/services/src/session/fullSendPace.ts` | `createFullSendPace`：节奏 = `resolveFullSendPace(模式, 卡在手)`；有任务在跑时每 5 分钟查一次卡（60s 巡检），卡事实最多 15 分钟；节奏翻转时给所有 live 根会话写持久提示、给正在跑的根会话发 guide；`syncOnTurnStart` 给切换当时空闲的根会话补发一次 guide（满额或收尾，续跑文案已带正文的不重发）；`resumePromptText` 续跑前现查并记账 |
+| `packages/services/src/usage-stats/quotaResumeProbe.ts` | `createQuotaResumeProbe`：取代 `node.ts` 的内联探测（2026-12-04 冷会话实机事故）。跳过子代理；先 `ensureSessionReady`，再以默认策略读模型选择（去掉 `existing-only`），最后 `testModelConnectivity`（75s 超时）并按 `classifyQuotaProbeError` 归类 |
+| `quotaResumeTracker.ts` / `quotaWatchdogService.ts` | `QuotaResumeDispatchPort.isSubagentSession?`：失败入口（含 renderer 上报）与 `dispatch` 拦截并取消（`subagent_session`）；`runTick` 扫除库里历史遗留的子代理待续跑行，绝不探测或派发 |
+| `node.ts` | 导出 `createFullSendPace`、`resolveFullSendPace`、`FULL_SEND_*`、`NORMAL_PACE_NOTE`、`createSubagentStartPlanRoute`、`START_PLAN_ROUTE_REFRESH_MS`、`createQuotaResumeProbe`；`createSubagentsService` 传 `startPlanRoute`（usage stats 就绪后补一次刷新）；看门狗装配处创建协调器，`fullSendPaceRef` 供 `onSessionRunning`（新一轮补发）与 `settingService.onDidUpdate`（`fullSendMode` / `subagentStartPlanAutoRouteEnabled`）接线；`sendResumeText` 用 `resumePromptText(RESUME_PROMPT_TEXT, target)`；`isSubagentSession` 合并 `sess_subagent_` 前缀与 live `parentSessionId`，供 dispatch port 与 `createQuotaResumeProbe` 共用 |
+| `packages/shared/src/zcode-protocol-v4/command.ts` | `commandPayloadSchemas.setPostCompactNote: { note: string(max 4000) \| null }`（非 CAS） |
+| CLI bootstrap `handlers/model-config.ts` | `setPostCompactNote` → `runtime.updateConfig({ postCompactNote })` |
+| CLI core | `config.postCompactNote`；`compact-active.ts` 把它作为 `trailingNote` 传给 `buildCompactSummaryMessage`，`compact/prompt.ts` 附在续跑消息末尾；`helpers/subagent-compact-policy.ts` 让子代理继承父会话压缩策略里与模型无关的几项；`tool/handlers/task-output.ts` 在始终后台模式下对运行中的 `local_agent` 立即返回 `not_ready` + `deferred_agent_wait` |
+| `packages/ui` | `AutoResumeSettingsCard`：满额发送三态选择、内置子代理周额度池开关；`SubagentsSection`：手动选模型时关闭自动路由并 toast |
+
+**已知未验证**：
+- `requestedDelivery: "guide"` 在真实运行中的回合里的注入体验（已核对 CLI 源码：可 steer 时下一步注入，否则作为 guide 入队，未在真实运行中实测）。
+- 冷会话经 `ensureSessionReady` 拉起后 `readSession` 返回 `settings.model.current` 的实机路径（单测只覆盖辅助函数的调用顺序，未在真实冷 runtime 上端到端复现）。
+- Start Plan 目录是否同时提供 GLM-5.4（规则两种情况都处理：池里有就用，没有就用 Flash）。
+- Start Plan 池在子代理跑到一半时用尽的表现（下一次刷新 ≤2 分钟内切回用户保存的覆盖）。

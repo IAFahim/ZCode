@@ -16,6 +16,8 @@ const NEW_WATCHDOG_KEYS = [
   "commandHeartbeatMinutes",
   "autoClaimOffersEnabled",
   "startPlanAutoSwitchEnabled",
+  "subagentStartPlanAutoRouteEnabled",
+  "fullSendMode",
 ] as const;
 
 const DEFAULTS = {
@@ -29,6 +31,8 @@ const DEFAULTS = {
   autoClaimOffersEnabled: true,
   startPlanAutoSwitchEnabled: true,
   autoCompactThresholdPercent: 100,
+  subagentStartPlanAutoRouteEnabled: true,
+  fullSendMode: "auto",
 };
 
 function pick(settings: Record<string, unknown>) {
@@ -49,6 +53,8 @@ describe("AppSettings schema：配额守护与自动压缩设置", () => {
       commandHeartbeatMinutes: 60,
       autoClaimOffersEnabled: false,
       startPlanAutoSwitchEnabled: false,
+      subagentStartPlanAutoRouteEnabled: false,
+      fullSendMode: "off",
       autoCompactThresholdPercent: 25,
     }) as unknown as Record<string, unknown>;
     expect(pick(parsed)).toEqual({
@@ -59,6 +65,8 @@ describe("AppSettings schema：配额守护与自动压缩设置", () => {
       autoClaimOffersEnabled: false,
       startPlanAutoSwitchEnabled: false,
       autoCompactThresholdPercent: 25,
+      subagentStartPlanAutoRouteEnabled: false,
+      fullSendMode: "off",
     });
   });
 
@@ -103,6 +111,9 @@ describe("AppSettings patch schema", () => {
       { autoClaimOffersEnabled: false },
       { startPlanAutoSwitchEnabled: false },
       { autoCompactThresholdPercent: 5 },
+      { subagentStartPlanAutoRouteEnabled: false },
+      { fullSendMode: "always" },
+      { fullSendMode: "off" },
     ];
     for (const patch of patches) {
       expect(appSettingsPatchSchema.parse(patch)).toEqual(patch);
@@ -110,6 +121,8 @@ describe("AppSettings patch schema", () => {
     expect(Object.keys(appSettingsPatchSchema.shape)).toEqual(
       expect.arrayContaining([...NEW_WATCHDOG_KEYS, "autoCompactThresholdPercent"]),
     );
+    // 满额发送只有三档；未知值在 patch 边界被拒。
+    expect(appSettingsPatchSchema.safeParse({ fullSendMode: "yes" }).success).toBe(false);
   });
 
   it("越界值在 patch 边界被拒", () => {

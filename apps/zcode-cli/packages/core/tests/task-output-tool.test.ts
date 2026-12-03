@@ -9,6 +9,7 @@ import {
   SessionEventType,
   TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
   TASK_OUTPUT_MAX_TIMEOUT_MS,
+  TASK_OUTPUT_ALWAYS_BACKGROUND_DESCRIPTION_LINE,
   TASK_OUTPUT_PROVIDER_DESCRIPTION,
   TASK_OUTPUT_TOOL_NAME,
   createRootTraceContext,
@@ -1661,6 +1662,105 @@ describe("TaskOutput command heartbeat", () => {
       heartbeat: { elapsed_ms: FOREGROUND_TIMEOUT_MS + 60_000, interval_ms: 60_000 },
     });
     expect(String(result.modelContent)).toContain(heartbeatBlock(180_000, "3m 00s", 60_000));
+  });
+});
+
+describe("TaskOutput with sub-agents always in the background", () => {
+  const alwaysBackgroundEntry = createTaskOutputToolEntry({ agentAlwaysBackground: true });
+
+  it("says in its description that it never waits for a running sub-agent", () => {
+    expect(alwaysBackgroundEntry.metadata.description).toContain(
+      TASK_OUTPUT_ALWAYS_BACKGROUND_DESCRIPTION_LINE.trim(),
+    );
+    expect(taskOutputToolEntry.metadata.description).not.toContain("never waits");
+  });
+
+  it("returns a running sub-agent at once on block=true instead of waiting a heartbeat", async () => {
+    const registry = registryWithTask(runtimeTask());
+    const events: string[] = [];
+    const startedAt = Date.now();
+
+    const output = await alwaysBackgroundEntry.handler(
+      { task_id: "agent_1", block: true },
+      toolContext(registry, {
+        emitEvent: async (event) => {
+          events.push(event.type);
+        },
+      }),
+    );
+
+    // 省略 timeout 时旧行为要等满一个命令心跳（默认 15 分钟）；这里必须立刻返回。
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(output).toMatchObject({
+      retrieval_status: "not_ready",
+      deferred_agent_wait: true,
+      task: { task_id: "agent_1", task_type: "local_agent", status: "running" },
+    });
+    expect(events).toEqual([]);
+    // 不能标 notified：完成通知还要照常送回父会话。
+    expect(registry.get("agent_1")?.notified).not.toBe(true);
+    const content = formatTaskOutputModelContent(output);
+    expect(content).toContain("<deferred_agent_wait>");
+    expect(content).toContain("Do not call TaskOutput for this task again");
+    expect(content).toContain("<task-notification>");
+  });
+
+  it("still returns a finished sub-agent as success", async () => {
+    const registry = registryWithTask(
+      runtimeTask({ status: "completed", output: completedAgentOutput("finished") }),
+    );
+
+    await expect(
+      alwaysBackgroundEntry.handler({ task_id: "agent_1", block: true }, toolContext(registry)),
+    ).resolves.toMatchObject({
+      retrieval_status: "success",
+      task: { status: "completed", output: "finished" },
+    });
+  });
+
+  it("still waits for a running background shell", async () => {
+    const registry = registryWithTask(
+      runtimeTask({
+        agentId: "bash_1",
+        agentType: "local_bash",
+        taskId: "bash_1",
+        taskType: "local_bash",
+        type: "local_bash",
+        status: "running",
+      }),
+    );
+
+    const output = await alwaysBackgroundEntry.handler(
+      { task_id: "bash_1", block: true, timeout: 0 },
+      toolContext(registry),
+    );
+
+    expect(output).toMatchObject({ retrieval_status: "timeout", task: { status: "running" } });
+    expect(output).not.toHaveProperty("deferred_agent_wait");
+  });
+
+  it("keeps the old wait when sub-agents are not always in the background", async () => {
+    const registry = registryWithTask(runtimeTask());
+
+    const output = await taskOutputToolEntry.handler(
+      { task_id: "agent_1", block: true, timeout: 0 },
+      toolContext(registry),
+    );
+
+    expect(output).toMatchObject({ retrieval_status: "timeout", task: { status: "running" } });
+    expect(output).not.toHaveProperty("deferred_agent_wait");
+  });
+
+  it("registerBuiltInTools hands the always-background switch to TaskOutput", () => {
+    const alwaysBackground = createToolRegistry();
+    registerBuiltInTools(alwaysBackground, { agentAlwaysBackground: true });
+    expect(alwaysBackground.get(TASK_OUTPUT_TOOL_NAME)?.metadata.description).toContain(
+      "never waits",
+    );
+
+    const legacy = createToolRegistry();
+    registerBuiltInTools(legacy, { agentAlwaysBackground: false });
+    expect(legacy.get(TASK_OUTPUT_TOOL_NAME)?.metadata.description).not.toContain("never waits");
   });
 });
 

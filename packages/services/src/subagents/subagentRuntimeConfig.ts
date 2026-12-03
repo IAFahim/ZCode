@@ -3,6 +3,9 @@ import { dirname, join, resolve } from "node:path";
 import {
   parseAgentProfileFromMarkdown,
   resolveSubagentRuntimeProfiles,
+  resolveSubagentStartPlanOverrides,
+  type BuiltInSubagentModelSelectionOverrides,
+  type StartPlanPoolResolution,
   type SubagentRuntimeConfig,
   type SubagentRuntimeState,
 } from "@zcode/shared";
@@ -92,6 +95,14 @@ export function createSubagentRuntimeConfigCache(reader: ConfigReader) {
   let state: { path: string; scope: Scope<SubagentRuntimeState> } | undefined;
   const workspaces = new Map<string, Scope<Profiles>>();
   const snapshots = new Map<string, SubagentRuntimeConfig>();
+  // 内置子代理的 Start Plan 自动路由：Host 按额度快照算出，不落盘，只在发布快照时套用。
+  // 余额读不出来（unknown）时原样发布用户保存的覆盖。
+  let startPlanRoute: { enabled: boolean; pool: StartPlanPoolResolution } = {
+    enabled: false,
+    pool: { state: "unknown" },
+  };
+  const effectiveBuiltInOverrides = (stored: BuiltInSubagentModelSelectionOverrides) =>
+    resolveSubagentStartPlanOverrides({ stored, ...startPlanRoute });
   const key = (workspace: Workspace) =>
     workspace.workspaceIdentity?.trim() || workspace.workspacePath;
   const assertActive = () => {
@@ -112,6 +123,9 @@ export function createSubagentRuntimeConfigCache(reader: ConfigReader) {
           ...resolveSubagentRuntimeProfiles(
             [...profiles(user.scope.value), ...profiles(project.value)],
             state.scope.value,
+          ),
+          builtInModelSelectionOverrides: effectiveBuiltInOverrides(
+            state.scope.value.builtInModelSelectionOverrides,
           ),
         });
     }
@@ -162,6 +176,15 @@ export function createSubagentRuntimeConfigCache(reader: ConfigReader) {
     assertActive();
   }
   return {
+    /** 额度池或设置变化后重新发布；已就绪的快照在工作区作用域重读期间保留上一份完整结果。 */
+    setStartPlanRoute(route: { enabled: boolean; pool: StartPlanPoolResolution }) {
+      startPlanRoute = route;
+      publish();
+    },
+    /** 设置页展示内置子代理此刻生效的模型；与运行时快照同一套规则。 */
+    effectiveBuiltInOverrides(stored: BuiltInSubagentModelSelectionOverrides) {
+      return effectiveBuiltInOverrides(stored);
+    },
     async prepare(workspace?: Workspace) {
       assertActive();
       const initializing: Scope<unknown>[] = [];

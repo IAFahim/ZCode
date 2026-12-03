@@ -193,5 +193,8 @@
   "packages/desktop/test/marketingTouchService.test.ts",
   "apps/zcode-cli/packages/core/tests/command-heartbeat.test.ts",
   "packages/desktop/test/offerAutoClaim.test.ts",
-  "packages/desktop/test/compactHoldPolicy.test.ts"
+  "packages/desktop/test/compactHoldPolicy.test.ts",
+  "packages/desktop/test/subagentStartPlanRoute.test.ts",
+  "packages/desktop/test/fullSendPace.test.ts",
+  "packages/desktop/test/quotaResumeProbe.test.ts"
 ]

@@ -338,6 +338,19 @@ export { createPluginSyncService } from "./plugin-sync/pluginSyncService.js";
 export { createPluginsService } from "./plugins/pluginsService.js";
 export { createPluginManagementService } from "./plugins/pluginManagementService.js";
 export { createSubagentsService } from "./subagents/subagentsService.js";
+export {
+  createSubagentStartPlanRoute,
+  START_PLAN_ROUTE_REFRESH_MS,
+} from "./subagents/subagentStartPlanRoute.js";
+export {
+  createFullSendPace,
+  resolveFullSendPace,
+  FULL_SEND_CARD_MAX_AGE_MS,
+  FULL_SEND_CARD_POLL_MS,
+  FULL_SEND_NOTE,
+  NORMAL_PACE_NOTE,
+} from "./session/fullSendPace.js";
+export { createSubagentRuntimeConfigCache } from "./subagents/subagentRuntimeConfig.js";
 export { createCommandsService } from "./commands/commandsService.js";
 export { createHooksService } from "./hooks/hooksService.js";
 export { createMemoryService } from "./memory/memoryService.js";
@@ -489,6 +502,10 @@ export {
   type ResumeTaskBookkeeping,
   type TaskActivity,
 } from "./usage-stats/quotaResumeTracker.js";
+export {
+  createQuotaResumeProbe,
+  type QuotaResumeProbeDeps,
+} from "./usage-stats/quotaResumeProbe.js";
 export {
   isUserTakeoverCommand,
   isRuntimeInitializingRejection,
@@ -690,30 +707,32 @@ import {
 } from "./model-provider/accountRequestAuthService.js";
 import { createSourceServerWorkspaceService } from "./source-server-workspace/sourceServerWorkspaceService.js";
 import { createUsageStatsService } from "./usage-stats/usageStatsService.js";
-import { classifyQuotaProbeError, observeQuotaUsage } from "./usage-stats/quotaWatchdogDomain.js";
+import { hasUsableResetCard, observeQuotaUsage } from "./usage-stats/quotaWatchdogDomain.js";
 import {
   QuotaWatchdogService,
   type QuotaResumeDispatchPort,
   type TurnOutcomeWaitResult,
 } from "./usage-stats/quotaWatchdogService.js";
-import {
-  isOutcomeForInput,
-  type QuotaProbeResult,
-  type QuotaResumeTarget,
-} from "./usage-stats/quotaResumeTracker.js";
+import { createQuotaResumeProbe } from "./usage-stats/quotaResumeProbe.js";
+import { isOutcomeForInput, type QuotaResumeTarget } from "./usage-stats/quotaResumeTracker.js";
 import {
   sendAfterRuntimeReady,
   withUserTakeoverCancel,
 } from "./usage-stats/quotaResumeCommandGuard.js";
 import { ResumeIntentRepo } from "./session/resumeIntentRepo.js";
 import { createAutoCompactPolicySync } from "./session/autoCompactPolicySync.js";
+import { createFullSendPace, type FullSendPaceCoordinator } from "./session/fullSendPace.js";
 import {
   createCompactHoldCoordinator,
   COMPACT_HOLD_OBSERVATION_TTL_MS,
   type CompactHoldCoordinator,
 } from "./session/compactHoldPolicy.js";
 import { createHostCommandEnvelope } from "./zcode-agent/zcodeV4HostCommand.js";
-import type { CodingPlanResetScopeRequest, ModelSelection } from "@zcode/shared";
+import type {
+  CodingPlanResetScopeRequest,
+  UsageEntitlementRequest,
+  UsageEntitlementSnapshot,
+} from "@zcode/shared";
 import { createCodingPlanSubscriptionService } from "./coding-plan-subscription/codingPlanSubscriptionService.js";
 import { createClientConfigService } from "./client-config/clientConfigService.js";
 import { IClientConfigService } from "./client-config/clientConfig.js";
@@ -2016,8 +2035,22 @@ export function createLocalServices(options: {
     claimAppToolCallForUi: (params) => zcodeAgentService.claimAppToolCallForUi(params),
     resolveAppToolCallForUi: (params) => zcodeAgentService.resolveAppToolCallForUi(params),
   });
+  // 内置子代理 Start Plan 自动路由：额度服务在本函数后面才创建，这里经晚绑定的引用取快照。
+  let readStartPlanEntitlementSnapshot:
+    | ((request: UsageEntitlementRequest) => Promise<UsageEntitlementSnapshot>)
+    | undefined;
   const subagentsService = createSubagentsService({
     isDesktopRuntime: true,
+    startPlanRoute: {
+      readEnabled: async () =>
+        (await settingService.get()).subagentStartPlanAutoRouteEnabled !== false,
+      getEntitlementSnapshot: (request) => {
+        if (!readStartPlanEntitlementSnapshot) {
+          return Promise.reject(new Error("usage stats service is not ready yet"));
+        }
+        return readStartPlanEntitlementSnapshot(request);
+      },
+    },
   });
   const commandsService = createCommandsService({ isDesktopRuntime: true });
   const hooksService = createHooksService({
@@ -2569,6 +2602,8 @@ export function createLocalServices(options: {
   // 重置前压缩保持（见 compactHoldPolicy）：协调器在看门狗装配处创建（晚于 Agent 服务），
   // 这里先立 ref。保持期内新建 / 冷恢复的 runtime 与 live 会话拿到的都是"尽量晚压缩"策略。
   const compactHoldRef: { current: CompactHoldCoordinator | null } = { current: null };
+  // 满额发送（见 fullSendPace）：协调器同样在看门狗装配处创建，这里经 ref 接线。
+  const fullSendPaceRef: { current: FullSendPaceCoordinator | null } = { current: null };
   const zcodeAgentService = createZCodeAgentService({
     credentialCipherProvider,
     reportPluginTelemetryEvent: options?.reportPluginTelemetryEvent,
@@ -2902,6 +2937,12 @@ export function createLocalServices(options: {
       });
       // 在跑任务数变了：重置前压缩保持只看"恰好一个任务在跑"，重新评估。
       void compactHoldRef.current?.evaluate("session-running");
+      void fullSendPaceRef.current?.syncOnTurnStart(target).catch((error: unknown) => {
+        autoCompactPolicyLogger.warn("full-send note sync on turn start failed", {
+          sessionId: target.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     },
     // v4 命令只返回准入回执，退出保护必须消费权威会话状态而不是 RPC 在途数。
     reportActiveSessionCount: options?.taskRuntimeReporter?.onActiveSessionCountChanged
@@ -3018,7 +3059,23 @@ export function createLocalServices(options: {
       ),
     afterChange: publishProjectChange,
   });
+  const subagentStartPlanRouteLogger = createServiceLogger("subagentStartPlanRoute");
+  const fullSendPaceLogger = createServiceLogger("full-send-pace");
   settingService.onDidUpdate((event) => {
+    if (event.keys.includes("fullSendMode")) {
+      void fullSendPaceRef.current?.onSettingsChanged().catch((error: unknown) => {
+        fullSendPaceLogger.warn(undefined, "pace refresh after settings change failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    if (event.keys.includes("subagentStartPlanAutoRouteEnabled")) {
+      void subagentsService.refreshStartPlanRoute().catch((error: unknown) => {
+        subagentStartPlanRouteLogger.warn(undefined, "subagent Start Plan route refresh failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
     if (
       event.keys.includes("autoCompactEnabled") ||
       event.keys.includes("autoCompactThresholdPercent") ||
@@ -3322,6 +3379,10 @@ export function createLocalServices(options: {
           zcodeAgentService,
           officialMcpCredentialSource,
         });
+        // 额度服务就绪后补上子代理 Start Plan 自动路由的第一次快照（启动时那次因未就绪而跳过）。
+        readStartPlanEntitlementSnapshot = (request) =>
+          usageStatsServiceImpl.getEntitlementSnapshot(request);
+        void subagentsService.refreshStartPlanRoute();
         // 配额守护与自动续跑（docs/quota-watchdog/spec.md）：运行态单例属主在本集合，
         // renderer 经 IUsageStatsService 可选契约方法读写；意图/快照持久化在 tasks-index.sqlite。
         const resumeIntentRepo = new ResumeIntentRepo();
@@ -3359,6 +3420,11 @@ export function createLocalServices(options: {
         const ensureTaskIndexed = (target: QuotaResumeTarget) => {
           zcodeTaskIndexSyncer.ensureSessionSubscription(sessionTargetOf(target));
         };
+        // 识别子代理会话：运行中会话看 sessions-index 的 parentSessionId；重启后尚未回源的冷行
+        // 按 CLI 的 `createSessionId("subagent_...")` 前缀兜底（否则旧库里遗留的子代理行逃过首次 tick）。
+        const isSubagentSession = (sessionId: string): boolean =>
+          sessionId.startsWith("sess_subagent_") ||
+          Boolean(zcodeTaskIndexSyncer.getSessionActivity(sessionId)?.parentSessionId);
         const quotaResumeDispatchPort: QuotaResumeDispatchPort = {
           getTaskActivity: ({ taskId }) => {
             const summary = zcodeTaskIndexSyncer.getSessionActivity(taskId);
@@ -3371,48 +3437,42 @@ export function createLocalServices(options: {
           },
           isCompactWorkActive: (sessionId) =>
             zcodeTaskIndexSyncer.getSessionActivity(sessionId)?.hasCompactWork === true,
-          // 额度报告滞后时的真实探测（见 gate 的 probeIfReportSuspect）：用任务自己的模型发一次最小的
-          // 连通性请求（固定 "hi"、不带对话历史、输出上限 512 token）。不进对话；额度类失败不消耗额度。
-          probeQuota: async (target): Promise<QuotaProbeResult> => {
-            const base = {
-              workspacePath: target.workspacePath,
-              ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
-            };
-            let selection: ModelSelection;
-            try {
+          isSubagentSession,
+          // 额度报告滞后时的真实探测（见 gate 的 probeIfReportSuspect 与 quotaResumeProbe.ts）：
+          // 先把会话拉到就绪（冷会话也探得了），再用任务自己的模型发一次最小的连通性请求。
+          probeQuota: createQuotaResumeProbe({
+            ensureSessionReady: (target) =>
+              zcodeAgentService.ensureSessionReady(sessionTargetOf(target)),
+            readModelSelection: async (target) => {
               const snapshot = await zcodeAgentService.readSession({
-                ...base,
+                workspacePath: target.workspacePath,
+                ...(target.workspaceIdentity
+                  ? { workspaceIdentity: target.workspaceIdentity }
+                  : {}),
                 sessionId: target.taskId,
-                runtimePolicy: "existing-only",
               });
               const current = snapshot.settings.model.current;
               if (!current) throw new Error("session has no model selection");
-              selection = current;
-            } catch (error) {
-              return {
-                ok: false,
-                kind: "other",
-                detail: `model selection unavailable: ${error instanceof Error ? error.message : String(error)}`,
-              };
-            }
-            try {
-              await zcodeAgentService.testModelConnectivity({
-                ...base,
+              return current;
+            },
+            testModelConnectivity: (target, selection, signal) =>
+              zcodeAgentService.testModelConnectivity({
+                workspacePath: target.workspacePath,
+                ...(target.workspaceIdentity
+                  ? { workspaceIdentity: target.workspaceIdentity }
+                  : {}),
                 selection,
-                signal: AbortSignal.timeout(75_000),
-              });
-              return { ok: true };
-            } catch (error) {
-              const detail = error instanceof Error ? error.message : String(error);
-              return {
-                ok: false,
-                kind: classifyQuotaProbeError(detail),
-                detail: detail.slice(0, 300),
-              };
-            }
-          },
+                signal,
+              }),
+            isSubagentSession,
+          }),
           sendResumeText: async ({ resumeIntentId, inputId, ...target }) => {
             ensureTaskIndexed(target);
+            // 满额发送（手里有五小时重置卡）时续跑文案附上并行推进的提示；现查一次卡。
+            const resumeText = await fullSendPace.resumePromptText(
+              RESUME_PROMPT_TEXT,
+              sessionTargetOf(target),
+            );
             await zcodeAgentService.ensureSessionReady(sessionTargetOf(target));
             // 与 zcodeTaskService.sendPrompt 的 v4 主路径同形：commandId 即本轮 inputId。
             // 冷会话：ensureSessionReady 只保证 runtime 已激活，v4 发布链未必 ready，紧随其后的命令会被
@@ -3427,7 +3487,7 @@ export function createLocalServices(options: {
                 envelope: createHostCommandEnvelope({
                   type: "sendText",
                   payload: {
-                    text: RESUME_PROMPT_TEXT,
+                    text: resumeText,
                     heldQueueDisposition: "keepQueueAndSend",
                     resumeIntentId,
                   },
@@ -3579,6 +3639,56 @@ export function createLocalServices(options: {
           },
         });
         compactHoldRef.current = compactHold;
+        // 满额发送（docs/quota-watchdog/spec.md）：手里有五小时重置卡时提示主 Agent 并行推进。
+        // 看门狗只在额度偏低时看卡，所以这里在有任务运行时另做轻量查卡。
+        const fullSendPace = createFullSendPace({
+          readSettings: () => settingService.get(),
+          hasRunningTasks: () => zcodeTaskIndexSyncer.runningTaskCount() > 0,
+          readHasResetCard: async () => {
+            const scope = await resolveResetScope();
+            if (!scope) return false;
+            const snapshot = await usageStatsServiceImpl.getCodingPlanResetStatus(scope);
+            return hasUsableResetCard(snapshot, "FIVE_HOUR", Date.now());
+          },
+          listCandidateSessions: () => zcodeTaskIndexSyncer.liveSessionRefs(),
+          getSessionActivity: (sessionId) => zcodeTaskIndexSyncer.getSessionActivity(sessionId),
+          getSessionLifecycle: (target) => zcodeAgentService.getSessionLifecycle(target),
+          sendNote: async ({ sessionId, workspacePath, workspaceIdentity }, note) => {
+            const ack = await zcodeAgentService.sendConversationCommandV4({
+              workspacePath,
+              ...(workspaceIdentity ? { workspaceIdentity } : {}),
+              envelope: createHostCommandEnvelope({
+                type: "setPostCompactNote",
+                payload: { note },
+                sessionId,
+              }),
+            });
+            if (ack.status !== "accepted") {
+              throw new Error(
+                `setPostCompactNote ack=${ack.status}${ack.reasonCode ? ` (${ack.reasonCode})` : ""}`,
+              );
+            }
+          },
+          sendGuide: async ({ sessionId, workspacePath, workspaceIdentity }, text) => {
+            const ack = await zcodeAgentService.sendConversationCommandV4({
+              workspacePath,
+              ...(workspaceIdentity ? { workspaceIdentity } : {}),
+              clientMode: "desktop-continuous",
+              envelope: createHostCommandEnvelope({
+                type: "sendText",
+                payload: { text, requestedDelivery: "guide" },
+                sessionId,
+              }),
+            });
+            if (ack.status !== "accepted") {
+              throw new Error(
+                `full-send guide ack=${ack.status}${ack.reasonCode ? ` (${ack.reasonCode})` : ""}`,
+              );
+            }
+          },
+        });
+        fullSendPaceRef.current = fullSendPace;
+        fullSendPace.start();
         compactHold.start();
         void quotaWatchdog.init().catch((error: unknown) => {
           quotaWatchdogLogger.warn("quota watchdog init failed", {

@@ -155,6 +155,8 @@ export interface AgentRuntimeConfig {
   maxTurns?: number;
   permissionTimeoutMs?: number;
   compact?: AutoCompactPolicyConfig;
+  /** 宿主附带的提示（v4 setPostCompactNote）：自动压缩后附在续跑消息末尾；缺省 = 没有。 */
+  postCompactNote?: string;
   targetCompletionVerification?: { enabled?: boolean };
   /** token 预算提醒；创建 runtime 时固定，缺省关闭（loop/meta-user-context.md）。 */
   totalTokensReminder?: { enabled?: boolean };

@@ -474,6 +474,19 @@ describe("runtime compact helpers", () => {
     expect(continuation).toContain("Resume directly — do not acknowledge the summary");
   });
 
+  it("appends the host trailing note after the continuation text, and nothing when blank", () => {
+    const plain = buildCompactSummaryMessage("Summary:\nabc", { suppressFollowup: true });
+    expect(plain.endsWith("as if the break never happened.")).toBe(true);
+    const noted = buildCompactSummaryMessage("Summary:\nabc", {
+      suppressFollowup: true,
+      trailingNote: "  <host_note>full send</host_note>\n",
+    });
+    expect(noted).toBe(`${plain}\n\n<host_note>full send</host_note>`);
+    expect(buildCompactSummaryMessage("Summary:\nabc", { trailingNote: "   " })).toBe(
+      buildCompactSummaryMessage("Summary:\nabc"),
+    );
+  });
+
   it("selects auto compact recent context on assistant-message boundaries", () => {
     const entries: RuntimeMessageEntry[] = [
       { message: { role: "system", content: "system prompt" } },

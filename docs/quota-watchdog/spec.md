@@ -221,6 +221,8 @@ v1 暂缓（后续补齐）：renderer editUserQuery / 显式"停止自动重试
 
 - 全部关闭 = **零行为变化**：不新增网络请求、不建表、不注册调度分支（验收 H）。
 - 设置变更经既有 `SettingsChanged` 广播生效；看门狗在下一个观测点读取新值，不要求即时重启。
+- 后续修订新增的设置不在上表：省卡、限时权益领取、重置前压缩保持、命令心跳、Start Plan 自动切换
+  见 §12；满额发送 `fullSendMode` 与内置子代理自动路由 `subagentStartPlanAutoRouteEnabled` 见 §14。
 
 ### 3.6 平台边界与已知限制
 
@@ -672,3 +674,101 @@ v4.0.0-watchdog.5 实机（2026-12-02）：15:28 额度耗尽，看门狗此后�
 - 重置就在省卡窗口内时到了卡：状态转 CLAIMING 但不烧 5 小时卡，重置过后直接续跑。
 - 排程：WAITING_RESET + 有任务在等 + 手里没卡 → 最近到期事项是 60s 看卡；用户接管后、关闭
   自动核销后都不再看卡。
+
+## 14. v3.4 修订（2026-12-03：满额发送；内置子代理自动走 Start Plan 周额度池；子代理不再拖住主上下文）
+
+三件事一直靠手动：有卡在手时要用户自己提醒主 Agent 多开子代理并行推进；每周的 Start Plan 额度
+（主要是 Flash）要在设置页手动把内置子代理切过去，经常忘了切、也忘了切回来；子代理一旦被
+`TaskOutput` 阻塞等待，主上下文就被占住，用户插不进话。
+
+### 14.1 满额发送（`fullSendPace`；`fullSendMode` = `auto` | `always` | `off`，默认 `auto`）
+
+手里有一张此刻可用的 5 小时重置卡时，到重置点之前花掉的额度都不白花——当前窗口越快用完越早
+重置。Host 据此让主 Agent 这一阵多开子代理并行推进；卡用掉后回到平常节奏。
+
+- **判定**（`resolveFullSendPace(mode, hasResetCard)`）：`off` → 平常；`always` → 满额；`auto` →
+  仅在卡在手时满额。只认 FIVE_HOUR 卡，WEEK 卡不触发（与核销规则一致）。
+- **卡的事实**：`hasUsableResetCard(getCodingPlanResetStatus(scope), "FIVE_HOUR", now)`，与 §13 的
+  核销判定同源。看门狗只在额度偏低时看卡，所以满额发送另有一条轻量轮询：**只在有任务在跑时**
+  每 5 分钟查一次（`FULL_SEND_CARD_POLL_MS`；每 60s 巡检一次是否到期、有没有任务在跑）。查不到时
+  沿用上一次的事实，最多 15 分钟（`FULL_SEND_CARD_MAX_AGE_MS`），之后按"没有卡"收口——宁可少并行。
+- **送达**（两条路，都只给根会话；子代理会话不提示，并行由主 Agent 安排）：
+  1. 持久提示：经 v4 `setPostCompactNote` 写进 live 会话，下一次自动压缩时附在续跑消息末尾
+     （随压缩一起喂给模型，不占当前回合）；回到平常节奏时清除。会话新一轮开始时按签名补发一次
+     （覆盖冷会话与重启）。
+  2. 当时的提示：节奏切换的那一刻，给正在 running 的根会话发一条 guide 文本（`sendText` +
+     `requestedDelivery: "guide"`：可 steer 的回合在下一步注入，否则入队按 guide 投递），不必等到
+     下一次压缩。切换当时处在空闲的根会话在下一轮开始时（`syncOnTurnStart`）补发同一条 guide（每段
+     满额发送只补一次；续跑文案已经附过正文的不再补）。回到平常节奏时，只给"被告知过满额发送"的
+     会话发收尾提示（`NORMAL_PACE_NOTE`：让在跑的子代理收尾、用上结果，不再为了并行而并行）——
+     切换当时在跑的立即发，空闲的在下一轮开始时补一次。
+- **看门狗续跑文案**：派发前现查一次卡（卡可能刚被核销），满额时在 `RESUME_PROMPT_TEXT` 末尾附
+  同一段提示。
+- **提示内容**（`FULL_SEND_NOTE`）：把剩余工作拆成独立块、并行跑子代理（同时最多 4 个）；每个
+  子代理给完整、自包含的简报，一文件一负责人；不等子代理（Agent 工具立即返回，`<task-notification>`
+  唤醒）；设计决策与精细改动留在主上下文；用户的指示优先（要求逐步做的不并行）；没有未完成的
+  任务则忽略。
+- **边界**：发不发卡、多久发一张仍只由服务端决定。客户端能保证的只是"卡在手时更快用完当前窗口"，
+  不承诺"烧得快 = 额度更多"。`off` 时零卡状态请求；`always` 时不查卡。
+
+### 14.2 内置子代理自动走 Start Plan 周额度池（`subagentStartPlanAutoRouteEnabled`，缺省开启）
+
+Start Plan 的周额度是独立的池（主要是 Flash）。手动覆盖只在设置页点一次，很少有人记得随额度切换，
+所以由 Host 按 Start Plan 自己的额度快照算出"此刻生效"的覆盖，**不改写用户保存的选择**。
+
+- **规则**（`resolveSubagentStartPlanOverrides`，shared；Host 运行时快照与设置页共用）：
+  - 池里有余额 → `general-purpose` 与 `Explore` 都走 Start Plan。用户原来的模型仍在池里就沿用；
+    不在就优先池里的 Flash，再退到池里的第一个。思考档位沿用原来的选择。
+  - 明确用尽 → 回到用户保存的覆盖；钉在 Start Plan 上的那几项改为跟随父会话，免得子代理起不来。
+  - 余额未知（未登录、查询失败、快照超过 10 分钟）→ 不介入。
+- **只认自己的快照**（`resolveStartPlanPool`）：别的供应商的快照说明余额未知；只看活跃的模型用量桶
+  （与输入区 Start Plan 自动切换同一判定，§12.7）；桶里的模型代码换成模型目录的写法
+  （去 `model:` 前缀、`_` → `-`）。
+- **查哪一家**：跟随用户已有覆盖所属的家族（Z.AI / bigmodel），一项都没有按 Z.AI。
+- **接线**：`subagentsService` 每 2 分钟刷新一次（设置变化立即刷新），写进
+  `subagentRuntimeConfigCache.setStartPlanRoute`。CLI 每个父回合都拉取运行时快照，所以不需要额外的
+  推送，下一回合生效；设置页显示的也是生效的模型。
+- **手动优先**：用户在设置页给内置子代理选了模型 → 自动路由关闭（toast 提示），重新打开开关即可恢复。
+
+### 14.3 子代理不再拖住主上下文
+
+- **继承压缩阈值**（`inheritSubagentCompactPolicy`）：子代理运行时沿用父会话压缩策略里与模型无关的
+  几项（`enabled`、`usagePercentTrigger`、`bufferTokens`、`maxConsecutiveFailures`、`microcompact`）。
+  此前 child 配置不带 compact，子代理一律按统一算法（窗口 − buffer）压缩，Host 下发的用户阈值对
+  子代理不生效。窗口、输出上限与预算策略仍按子代理自己的模型解析。
+- **等待不再阻塞**（始终后台模式下）：`TaskOutput(block=true)` 对运行中的 `local_agent` 立即返回
+  `not_ready` + `deferred_agent_wait: true`，子代理完成时由 `<task-notification>` 唤醒。主上下文不再
+  被一次等待占住几分钟，用户随时能插话。同一会话里其它子代理的结果照常可读，合同见
+  [task-output-contract.md](../task-output-contract.md)。
+
+### 14.4 2026-12-04 实机修订：冷会话探测失败与子代理续跑意图
+
+2026-12-04 实机：某会话在 19:33 触发 5 小时限额（重置时刻 00:03:52）。00:05 看门狗按 §12.1 探测：
+同一时刻仍在线的另一个会话探测通过并在 00:05:00 自动续跑；等待了 4 个半小时的这个会话因为 runtime
+早已被回收，`probeQuota` 用 `runtimePolicy: "existing-only"` 读模型选择，连续 4 次以
+`model selection unavailable: Session runtime is not ready` 失败——探测永远"没得到结论"，按
+1→5→15→30 分钟阶梯无限推迟，直到 00:28:30 用户手动回来发消息才继续。同时发现一个子代理会话
+（`sess_subagent_…`）也经 renderer 上报通道建出了一条待续跑意图。
+
+- **冷会话探测前先拉起**（`quotaResumeProbe`）：与派发路径同形——先 `ensureSessionReady`，再以默认
+  策略读模型选择（`readSession`，不再用 `existing-only`），最后发最小连通性请求。
+- **子代理会话不接管续跑**：子代理的生命周期归父会话，不应独立续跑。`QuotaResumeDispatchPort` 新增
+  `isSubagentSession(sessionId)`（匹配 live `parentSessionId` 与 `sess_subagent_` 前缀，覆盖重启后
+  冷行）：失败入口（`handleSessionFailure`，含 renderer 上报）直接过滤并取消，看门狗每次 tick 顺手
+  清掉库里历史遗留的子代理待续跑行（取消原因 `subagent_session`），派发与探测亦拒不触碰子代理。
+
+### 14.5 验收补充
+
+- 卡到手且有任务在跑：最多 5 分钟内持久提示写入 live 根会话、正在跑的根会话收到一条 guide；
+  当时空闲的根会话在下一轮开始时补一条 guide（每段满额只补一次，续跑文案已带正文的不重发）；
+  日志 `full-send pace changed {pace: "full"}`。子代理会话不提示。
+- 卡被核销：下一次续跑文案不带满额提示（派发前现查）；持久提示清除；在跑的根会话收到收尾提示，
+  当时空闲但曾被告知满额的根会话在下一轮开始时补一次收尾提示。
+- `fullSendMode=off`：零卡状态请求；`always`：不查卡，直接满额。
+- 查卡失败：15 分钟内沿用旧事实，之后回到平常节奏。
+- Start Plan 池有余额：内置子代理请求走 `account:zai-start-plan`（bigmodel 家族走对应供应商）；
+  池用尽后回到用户保存的覆盖；未登录或查询失败时不变。
+- 冷会话额度探测：先 `ensureSessionReady` 再读模型选择再连通性测试；拉起或读取失败返回 `other`、
+  不发连通性请求；子代理会话直接跳过、不碰 runtime。
+- 子代理会话报额度失败不建续跑意图；库里已有历史子代理待续跑行在下一次 tick 取消（`subagent_session`），
+  既不探测也不派发。

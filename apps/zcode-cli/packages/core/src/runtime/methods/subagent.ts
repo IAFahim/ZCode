@@ -31,6 +31,7 @@ import { AgentRuntime } from "../agent-runtime.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { cloneModelSelection } from "../model-selection.js";
 import { resolveSubagentSelection } from "../helpers/subagent-selection.js";
+import { inheritSubagentCompactPolicy } from "../helpers/subagent-compact-policy.js";
 import type { AgentRuntimeDeps } from "../types.js";
 import { toMcpToolName } from "../../mcp/index.js";
 import { createSubagentMessageSink } from "../../subagent/message-steering.js";
@@ -306,10 +307,13 @@ export function createDefaultSubagentPort(
           childSessionId: request.sessionId,
           agentType: request.agentType,
         });
+        const inheritedCompactPolicy = inheritSubagentCompactPolicy(this.config.compact);
         const childRuntime = new AgentRuntime(
           request.sessionId,
           {
             ...childExecutionState,
+            // 子代理与父会话同比例自动压缩：继承 Host 下发的开关与用户阈值；窗口按子代理自己的模型解析。
+            ...(inheritedCompactPolicy ? { compact: inheritedCompactPolicy } : {}),
             // 模型选择的影响不只在最终 request.model：MCS、内建搜索与 token/media 预算会在
             // child runtime 内按 default model 预先塑形。同步 child 因此必须把整套执行
             // 配置都指向父 turn 快照；runner 禁止它转后台，provider registry 则由父 turn

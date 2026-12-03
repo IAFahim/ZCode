@@ -53,7 +53,10 @@ export async function setExecutionState(
 
 export function updateConfig(
   this: AgentRuntimeInternal,
-  patch: Pick<AgentRuntimeConfig, "mode" | "planEnabled" | "outputStyle" | "compact">,
+  patch: Pick<
+    AgentRuntimeConfig,
+    "mode" | "planEnabled" | "outputStyle" | "compact" | "postCompactNote"
+  >,
 ): void {
   if (patch.mode !== undefined || patch.planEnabled !== undefined) {
     const previous = resolveExecutionState(this.config);
@@ -81,6 +84,11 @@ export function updateConfig(
       }
       Object.assign(current, patch.compact);
     }
+  }
+  if ("postCompactNote" in patch) {
+    // 宿主提示（v4 setPostCompactNote）：下一次压缩时读取；null / 缺省即清除。
+    if (patch.postCompactNote) this.config.postCompactNote = patch.postCompactNote;
+    else delete this.config.postCompactNote;
   }
 }
 

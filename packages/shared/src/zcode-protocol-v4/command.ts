@@ -398,6 +398,9 @@ export const commandPayloadSchemas = {
       usagePercentTrigger: z.number().int().min(1).max(100).optional(),
     })
     .strict(),
+  // 满额发送提示（docs/quota-watchdog/spec.md）：Host 的配额看门狗写给会话的一段文字，下一次
+  // 自动压缩后附在续跑消息末尾；null = 清除。非 CAS、非输入型，纯 runtime 配置写入。
+  setPostCompactNote: z.object({ note: z.string().max(4000).nullable() }).strict(),
 } as const;
 
 export type CommandType = keyof typeof commandPayloadSchemas;

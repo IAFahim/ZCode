@@ -377,9 +377,13 @@ function resolveBuiltInToolEntryForBranch(
       embeddedSearchEnabled: options.embeddedSearchEnabled,
     });
   }
-  // 与 Bash 同理：TaskOutput 的等待间隔来自运行时配置，条目按配置现建。
+  // 与 Bash 同理：TaskOutput 的等待间隔来自运行时配置，条目按配置现建；子代理总在后台运行时
+  // 它对运行中的子代理不等待，与 Agent 工具读同一个开关。
   if (entry.metadata.name === TASK_OUTPUT_TOOL_NAME) {
-    return createTaskOutputToolEntry({ commandHeartbeatMs: options.commandHeartbeatMs });
+    return createTaskOutputToolEntry({
+      commandHeartbeatMs: options.commandHeartbeatMs,
+      agentAlwaysBackground: options.agentAlwaysBackground !== false,
+    });
   }
   if (entry.metadata.name === SUBMIT_RESULT_TOOL_NAME && options.submitResultSchema !== undefined) {
     return createSubmitResultToolEntry(options.submitResultSchema);

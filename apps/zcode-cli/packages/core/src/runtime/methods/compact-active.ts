@@ -657,6 +657,7 @@ async function compactActiveConversationImpl(
         // 与 summary 之前的请求前公告用同一判定：保留段非空。
         preservedMessagesKept: preservedEntries.length > 0,
         suppressFollowup: true,
+        trailingNote: this.config.postCompactNote,
       });
       const preservation = this.sessionStore
         ? await selectPersistedCompactTail({

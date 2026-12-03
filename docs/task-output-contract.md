@@ -86,6 +86,7 @@ terminal                         -> success + 当前 task
 ```
 
 - 初次查找不到任务：`No task found with ID: <task_id>`。
+- 「子智能体总在后台运行」（`agentAlwaysBackground`，缺省开启）时，`running / pending` 的 `local_agent` 任务在 `block=true` 下**不等待**：立即按 `not_ready` + 当前 task 返回，结果里带 `deferred_agent_wait: true`。原因：子代理一律后台，结果由完成通知送回（父回合空闲时开一个新回合）；等 TaskOutput 只会把父回合占住一个心跳，用户在这期间插不了话。这条路径不发 `ToolCallProgress`、不写 `notified`，完成通知照常发送。开关关闭时沿用轮询；`local_bash` / remote 等其它任务类型不受影响。
 - `block=true` 在等待前发出一次标准 `ToolCallProgress`。ZCode 复用现有 progress
   schema，不新增 TaskOutput 专属 Protocol 字段；该内部投影不影响
   provider-visible result。
@@ -149,6 +150,7 @@ terminal                         -> success + 当前 task
 - `exit_code` 仅在值不是 `null` / `undefined` 时输出。
 - `output.trim()` 为空时省略整个 output 标签；正文使用 `trimEnd()`。
 - `error` 仅在 truthy 时输出。
+- `deferred_agent_wait: true` 时在末尾追加 `<deferred_agent_wait>` 块（见「状态与通知」），明说本次没有等、再调用也不会等、完成通知会唤醒，以免模型把 `not_ready` 当成等待没生效而反复轮询。
 - 禁止输出 `description`、`prompt`、`result`、`output_file`、`truncated` 或 JSON wrapper。
 
 映射后的完整文本超过 100000 字符时，以 `text/plain` 保存完整文本（本地 artifact 使用 `.txt`），并向 provider 返回 `<persisted-output>` envelope；持久化失败时保留原始文本。ZCode 通用 `resultBudget` 不得再次改写 TaskOutput 文本。

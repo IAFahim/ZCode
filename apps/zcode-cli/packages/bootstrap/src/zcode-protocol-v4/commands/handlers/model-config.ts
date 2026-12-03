@@ -281,8 +281,26 @@ async function setAutoCompactPolicy(
   return undefined;
 }
 
+/**
+ * setPostCompactNote：Host 的配额看门狗写给本会话的提示文字，下一次自动压缩后附在续跑消息末尾
+ * （见 core 的 buildCompactSummaryMessage）。与 setAutoCompactPolicy 同类：纯 runtime 配置写入，
+ * 不发事件、不改投影、无需 CAS；note 为 null 即清除。
+ */
+async function setPostCompactNote(
+  host: V4CommandCoreHost,
+  envelope: CommandEnvelope,
+): Promise<CommandResult | undefined> {
+  const payload = envelope.payload as CommandPayloadMap["setPostCompactNote"];
+  const record = requireRecord(host, envelope.sessionId);
+  record.app.runtime.updateConfig({
+    postCompactNote: payload.note === null ? undefined : payload.note,
+  });
+  return undefined;
+}
+
 export const modelConfigHandlers = {
   switchModelConfig,
   switchCollaborationMode,
   setAutoCompactPolicy,
+  setPostCompactNote,
 };

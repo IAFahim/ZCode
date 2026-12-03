@@ -48,11 +48,14 @@ const TASK_OUTPUT_HEARTBEAT_GUIDANCE =
 /**
  * TaskOutput 条目。命令心跳随运行时配置注入（registerBuiltInTools → 本工厂）：ToolExecutionContext
  * 没有配置入口，handler 因此是闭包，与 Bash 的 timeoutPolicy 同一种注入方式。
+ * agentAlwaysBackground 与 Agent 工具同一个开关：开启时子代理一律后台，block=true 遇到运行中的
+ * 子代理不再等待（父回合因此不会被占住，用户在子代理运行期间仍能插话）。
  */
 export function createTaskOutputToolEntry(
-  options: { commandHeartbeatMs?: number } = {},
+  options: { commandHeartbeatMs?: number; agentAlwaysBackground?: boolean } = {},
 ): ToolEntry {
   const commandHeartbeatMs = resolveCommandHeartbeatMs(options.commandHeartbeatMs);
+  const agentAlwaysBackground = options.agentAlwaysBackground === true;
   return {
     aliases: TASK_OUTPUT_ALIASES,
     capability: "read output/logs from a background task",
@@ -61,7 +64,10 @@ export function createTaskOutputToolEntry(
       shouldDefer: true,
       name: TASK_OUTPUT_TOOL_NAME,
       searchHint: "read output/logs from a background task",
-      description: createTaskOutputProviderDescription({ commandHeartbeatMs }),
+      description: createTaskOutputProviderDescription({
+        commandHeartbeatMs,
+        agentAlwaysBackground,
+      }),
       readOnly: true,
       destructive: false,
       concurrentSafe: true,
@@ -70,7 +76,7 @@ export function createTaskOutputToolEntry(
       riskLevel: "low",
       needsApproval: false,
     },
-    handler: createTaskOutputHandler(commandHeartbeatMs),
+    handler: createTaskOutputHandler(commandHeartbeatMs, agentAlwaysBackground),
     validateInput: validateTaskOutputInput,
     formatModelContent: formatTaskOutputModelContent,
     formatPersistedModelContent: formatPersistedTaskOutputModelContent,
@@ -123,7 +129,10 @@ export function createTaskOutputToolEntry(
 /** 默认心跳（15 分钟）下的条目：builtInTools 清单，以及不经 registerBuiltInTools 的直接使用者。 */
 export const taskOutputToolEntry: ToolEntry = createTaskOutputToolEntry();
 
-function createTaskOutputHandler(commandHeartbeatMs: number): ToolHandler {
+function createTaskOutputHandler(
+  commandHeartbeatMs: number,
+  agentAlwaysBackground: boolean,
+): ToolHandler {
   return async (input, context) => {
     const parsed = TaskOutputInputSchema.parse(input) as TaskOutputInput;
     const inputFailure = getTaskOutputInputFailure(parsed, context.runtimeTaskRegistry);
@@ -136,6 +145,22 @@ function createTaskOutputHandler(commandHeartbeatMs: number): ToolHandler {
       return taskOutputFailure(
         TASK_OUTPUT_ERROR_CODE.TASK_NOT_FOUND,
         `No task found with ID: ${parsed.task_id}`,
+      );
+    }
+
+    // 子代理总在后台运行：运行中的子代理不等。结果由完成通知送回（父回合空闲时开一个新回合），
+    // 等 TaskOutput 只会把父回合占住一个心跳，用户在这期间插不了话。不标 notified，通知照常发。
+    if (
+      parsed.block &&
+      agentAlwaysBackground &&
+      initialTask.type === "local_agent" &&
+      isTaskActive(initialTask.status)
+    ) {
+      return taskOutputResult(
+        "not_ready",
+        await projectTask(initialTask, context),
+        undefined,
+        true,
       );
     }
 
@@ -254,8 +279,22 @@ export function formatTaskOutputModelContent(output: unknown): string {
   if (parsed.heartbeat) {
     blocks.push(formatTaskHeartbeat(parsed.heartbeat));
   }
+  if (parsed.deferred_agent_wait) {
+    blocks.push(TASK_OUTPUT_DEFERRED_AGENT_WAIT_BLOCK);
+  }
   return blocks.join("\n\n");
 }
+
+/**
+ * 子代理不等待时追加。必须明说「再调用也不会等」，否则模型会把 not_ready 当成等待没生效而反复轮询，
+ * 每次都是一次付费请求。
+ */
+const TASK_OUTPUT_DEFERRED_AGENT_WAIT_BLOCK = [
+  "<deferred_agent_wait>",
+  "<still_running>true</still_running>",
+  "This sub-agent is still running and this call did not wait. Sub-agents run in the background: a <task-notification> wakes you when it completes, even if your turn has ended. Do not call TaskOutput for this task again - another call will not wait either. If you have other useful work, do it now; otherwise end your turn. The user can keep talking to you while it runs.",
+  "</deferred_agent_wait>",
+].join("\n");
 
 /**
  * 命令心跳：等待结束而任务仍在运行时追加，告诉模型任务已经跑了多久、再等一次要多久。
@@ -378,11 +417,13 @@ function taskOutputResult(
   retrievalStatus: TaskOutputResult["retrieval_status"],
   task: TaskOutputTask | null,
   heartbeat?: TaskOutputHeartbeat,
+  deferredAgentWait = false,
 ): TaskOutputResult {
   return {
     retrieval_status: retrievalStatus,
     task,
     ...(heartbeat ? { heartbeat } : {}),
+    ...(deferredAgentWait ? { deferred_agent_wait: true as const } : {}),
   };
 }
 

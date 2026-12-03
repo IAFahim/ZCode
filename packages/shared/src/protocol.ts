@@ -406,6 +406,10 @@ export interface AppSettings {
   autoClaimOffersEnabled?: boolean;
   /** 所选模型在 Start Plan 有额度时自动改用 Start Plan，用尽后回落付费套餐；默认开启。 */
   startPlanAutoSwitchEnabled?: boolean;
+  /** 内置子代理（general-purpose / Explore）自动走 Start Plan 周额度池，用尽回到手动选择；默认开启。 */
+  subagentStartPlanAutoRouteEnabled?: boolean;
+  /** 满额发送：auto = 仅在可用的五小时重置卡在手时并行推进（默认）；always = 一直；off = 关闭。 */
+  fullSendMode?: "auto" | "always" | "off";
   /** Agent 回复语言（自由文本，未设置时跟随对话语言）；只由 Main 写入，见 docs/i18n/agent-reply-language.md。 */
   replyLanguage?: string;
   onboardingOccupation?:

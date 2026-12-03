@@ -3867,6 +3867,15 @@ const zhCN: Record<string, string> = {
   "settings.autoResume.startPlanAutoSwitchEnabled": "自动使用 Start Plan 额度",
   "settings.autoResume.startPlanAutoSwitchEnabledDescription":
     "所选模型在 Start Plan 还有额度时自动改用 Start Plan，用尽后回落到付费套餐。",
+  "settings.autoResume.subagentStartPlanAutoRouteEnabled": "内置子代理自动使用 Start Plan 周额度池",
+  "settings.autoResume.subagentStartPlanAutoRouteEnabledDescription":
+    "general-purpose 与 Explore 子代理在 Start Plan 周额度有余额时自动改用它（套餐包含你选的模型就沿用，否则用套餐里的 Flash 模型），用尽后回到手动选择。不用再手动切换。",
+  "settings.autoResume.fullSendMode": "手中有重置卡时满额发送",
+  "settings.autoResume.fullSendModeDescription":
+    "手里有五小时重置卡时，到重置前的额度都不白花，越快用完越早重置。Auto：提示主 Agent 用并行子代理推进，卡用掉后回到平常节奏。提示随每次压缩和自动续跑送达。",
+  "settings.autoResume.fullSendModeAuto": "自动（手中有重置卡时）",
+  "settings.autoResume.fullSendModeAlways": "一直",
+  "settings.autoResume.fullSendModeOff": "关闭",
   "settings.autoResume.minutesValue": "{minutes} 分钟",
   "settings.taskAutoArchiveDays": "归档保留时长",
   "settings.taskAutoArchiveDaysDescription": "会话最后更新时间早于该时长后，才会进入自动归档候选。",
@@ -5392,6 +5401,8 @@ const zhCN: Record<string, string> = {
   "settings.subagents.tools.inherit": "继承工具",
   "settings.subagents.tools.all": "全部工具",
   "settings.subagents.toggleAria": "切换 {name}",
+  "settings.subagents.startPlanAutoRouteTurnedOff":
+    "因为你手动选择了模型，子代理的 Start Plan 自动路由已关闭。可以在“自动续跑”设置里重新打开。",
   "settings.subagents.delete.title": "删除子智能体",
   "settings.subagents.delete.description": "确定要删除子智能体「{name}」吗？此操作无法撤销。",
   "settings.subagents.form.description":

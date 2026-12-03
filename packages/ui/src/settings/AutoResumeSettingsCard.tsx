@@ -95,6 +95,8 @@ export function AutoResumeSettingsCard({
     settings?.compactHoldBeforeResetMinutes ?? DEFAULT_COMPACT_HOLD_BEFORE_RESET_MINUTES;
   const autoClaimOffersEnabled = settings?.autoClaimOffersEnabled !== false;
   const startPlanAutoSwitchEnabled = settings?.startPlanAutoSwitchEnabled !== false;
+  const subagentStartPlanAutoRouteEnabled = settings?.subagentStartPlanAutoRouteEnabled !== false;
+  const fullSendMode = settings?.fullSendMode ?? "auto";
   return (
     <SettingsGroupCard>
       <SettingsRow
@@ -286,6 +288,56 @@ export function AutoResumeSettingsCard({
               void update({ startPlanAutoSwitchEnabled: enabled });
             }}
           />
+        }
+      />
+      <SettingsRow
+        controlLayout="wide"
+        label={intl.formatMessage({ id: "settings.autoResume.subagentStartPlanAutoRouteEnabled" })}
+        description={intl.formatMessage({
+          id: "settings.autoResume.subagentStartPlanAutoRouteEnabledDescription",
+        })}
+        control={
+          <Switch
+            aria-label={intl.formatMessage({
+              id: "settings.autoResume.subagentStartPlanAutoRouteEnabled",
+            })}
+            checked={subagentStartPlanAutoRouteEnabled}
+            onCheckedChange={(enabled) => {
+              void update({ subagentStartPlanAutoRouteEnabled: enabled });
+            }}
+          />
+        }
+      />
+      <SettingsRow
+        controlLayout="wide"
+        label={intl.formatMessage({ id: "settings.autoResume.fullSendMode" })}
+        description={intl.formatMessage({ id: "settings.autoResume.fullSendModeDescription" })}
+        control={
+          <Select
+            value={fullSendMode}
+            onValueChange={(value) => {
+              void update({ fullSendMode: value as "auto" | "always" | "off" });
+            }}
+          >
+            <SelectTrigger
+              aria-label={intl.formatMessage({ id: "settings.autoResume.fullSendMode" })}
+              size="lg"
+              className="w-full min-w-0 justify-between"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">
+                {intl.formatMessage({ id: "settings.autoResume.fullSendModeAuto" })}
+              </SelectItem>
+              <SelectItem value="always">
+                {intl.formatMessage({ id: "settings.autoResume.fullSendModeAlways" })}
+              </SelectItem>
+              <SelectItem value="off">
+                {intl.formatMessage({ id: "settings.autoResume.fullSendModeOff" })}
+              </SelectItem>
+            </SelectContent>
+          </Select>
         }
       />
     </SettingsGroupCard>

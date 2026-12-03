@@ -52,6 +52,8 @@ import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useModelSelectionServiceView } from "@/hooks/useModelSelectionView.js";
 import { useConfigWorkspaceServicesResolution as useWorkspaceServicesResolution } from "@/workspace-config-catalog/index.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { useSettings } from "@/hooks/useSettingService.js";
 import {
   buildRegistryModelSelectGroups,
   resolveModelDisplayName,
@@ -1306,6 +1308,11 @@ export function SubagentsSection({
   workspaceIdentity,
 }: SubagentsSectionProps) {
   const { intl, locale } = useZCodeIntl();
+  // 内置子代理的 Start Plan 自动路由（开关在 AutoResumeSettingsCard）：用户亲手选了模型就以手动为准。
+  // 设置属于本机 Host，固定用本机服务读写（与 SettingsPage 同理）。
+  const { settings: localHostSettings, update: updateLocalHostSettings } = useSettings({
+    services: useBaseWorkspaceServices(),
+  });
   const confirmDialog = useConfirmDialog();
   const plugins = usePluginManagementStore((state) => state.plugins);
   const availablePlugins = usePluginManagementStore((state) => state.availablePlugins);
@@ -1646,6 +1653,10 @@ export function SubagentsSection({
         const modelSelection = toSubagentModelSelection(config.model, config.thoughtLevel);
         if (agentName) {
           await subagentsService.setBuiltInModelOverride({ agentName, modelSelection });
+          if (localHostSettings?.subagentStartPlanAutoRouteEnabled === true) {
+            await updateLocalHostSettings({ subagentStartPlanAutoRouteEnabled: false });
+            toast(intl.formatMessage({ id: "settings.subagents.startPlanAutoRouteTurnedOff" }));
+          }
         } else {
           // 稳定 ID 不含插件版本；升级换目录后继续读取同一份用户 Selection 覆盖。
           await subagentsService.setPluginAgentModelOverride({ agentId: agent.id, modelSelection });
@@ -1664,7 +1675,15 @@ export function SubagentsSection({
         markAgentOperating(agent.id, false);
       }
     },
-    [markAgentOperating, refresh, refreshMentionStore, subagentsService],
+    [
+      intl,
+      localHostSettings?.subagentStartPlanAutoRouteEnabled,
+      markAgentOperating,
+      refresh,
+      refreshMentionStore,
+      subagentsService,
+      updateLocalHostSettings,
+    ],
   );
 
   const handleEdit = useCallback(

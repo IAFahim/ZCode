@@ -20,6 +20,16 @@ const ENOUGH_MESSAGES = [
 ];
 
 describe("auto compact policy", () => {
+  // 宿主提示（v4 setPostCompactNote → runtime.updateConfig({ postCompactNote })）：压缩后续跑
+  // 消息在压缩时读取它；null / 缺省即清除，不影响压缩策略本身。
+  it("updateConfig(postCompactNote) 写入后可读，清除后回到缺省", () => {
+    const runtime = { config: { compact: { enabled: true } } } as unknown as AgentRuntimeInternal;
+    updateConfig.call(runtime, { postCompactNote: "full send" });
+    expect(runtime.config.postCompactNote).toBe("full send");
+    expect(runtime.config.compact).toEqual({ enabled: true });
+    updateConfig.call(runtime, { postCompactNote: undefined });
+    expect("postCompactNote" in runtime.config).toBe(false);
+  });
   // 运行中即时应用（v4 setAutoCompactPolicy → runtime.updateConfig({ compact })）：
   // 策略每个模型步从 runtime.config.compact 重新读取，所以写入后下一个模型步就按新阈值判断。
   it("updateConfig(compact) 后阈值立即变化；原地更新保持对象引用；调回 100 清掉旧阈值", () => {

@@ -151,6 +151,16 @@ bootstrap 启动时读取 state；本地集成入口在新父上下文使用 Hos
 
 custom / workspace profile 的既有加载、命名优先级和模型字段保持不变。plugin profile 的命名优先级不变；bootstrap 加载插件 agent 时读取同一 state 文件，按 id 把 model / thought level 覆盖注入规范名 profile 与裸名别名 profile，未命中时保留 md 声明的 model。
 
+### 内置子代理自动走 Start Plan 周额度池（`subagentStartPlanAutoRouteEnabled`，缺省开启）
+
+手动覆盖只在设置页点一次，用户很少记得随额度切换。Host 发布运行时快照时按 Start Plan 自己的额度快照算出「此刻生效」的覆盖（`resolveSubagentStartPlanOverrides`，`packages/shared/src/subagent-start-plan-route.ts`），不改写 state 文件里用户保存的选择：
+
+- Start Plan 池里有余额：`general-purpose` 与 `Explore` 都走 Start Plan。用户原来的模型仍在池里就沿用，否则优先池里的 Flash，再退到池里的第一个；thought level 沿用原来的选择。
+- 池明确用尽：回到用户保存的覆盖；钉在 Start Plan 上的项改为跟随父会话。
+- 余额未知（未登录、查询失败、快照超过 10 分钟）：不介入。
+
+接线：`subagentsService` 每 2 分钟刷新一次（`createSubagentStartPlanRoute`），经 `subagentRuntimeConfigCache.setStartPlanRoute` 写进运行时快照。CLI 每个父回合都拉取快照，所以下一回合生效，不需要额外推送；Settings 的内置 subagent 列表显示的也是生效模型。用户在 Settings 手动为内置 subagent 选模型时关闭自动路由并 toast 提示。详见 [quota-watchdog/spec.md §14.2](quota-watchdog/spec.md)。
+
 ## 插件 subagent 的发现范围
 
 Settings 与 runtime 必须看到同一批插件 subagent。runtime 通过 plugin resolve 同时加载 marketplace 安装插件与内置官方插件；services 的 `discoverPluginAgents` 过去只读 `installed_plugins.json`，导致内置官方插件（如 `document-skills` 的 `judge`）在 Settings 不可见。修复后 services 额外扫描 `<cli storage>/plugins/cache/zcode-plugins-official/<name>/<version>/`：

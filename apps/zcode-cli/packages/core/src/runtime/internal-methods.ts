@@ -73,7 +73,10 @@ import type {
 
 export interface AgentRuntimeCoreMethods {
   updateConfig(
-    patch: Pick<AgentRuntimeConfig, "mode" | "planEnabled" | "outputStyle" | "compact">,
+    patch: Pick<
+      AgentRuntimeConfig,
+      "mode" | "planEnabled" | "outputStyle" | "compact" | "postCompactNote"
+    >,
   ): void;
   initializeSessionShellEnvironmentIfNeeded(
     selection: ExecutionShellSelection | (() => ExecutionShellSelection),
